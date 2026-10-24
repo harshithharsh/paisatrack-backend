@@ -1,0 +1,47 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+const emptyToUndefined = (v: unknown) => (v === '' ? undefined : v);
+
+const schema = z.object({
+  PORT: z.coerce.number().default(4000),
+  FRONTEND_URL: z.string().url().default('http://localhost:5173'),
+  BACKEND_URL: z.string().url().default('http://localhost:4000'),
+  DATABASE_URL: z.string().default('postgres://localhost:5432/finance_dashboard'),
+  INDMONEY_MODE: z.enum(['live', 'mock']).default('live'),
+  INDMONEY_MCP_URL: z.string().url().default('https://mcp.indmoney.com/mcp'),
+  INDMONEY_SCOPES: z.string().default('portfolio:read'),
+  TOKEN_ENCRYPTION_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
+  INDMONEY_ACCESS_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
+  INDMONEY_TOOL_ARGS: z.preprocess(emptyToUndefined, z.string().optional()),
+  DEFAULT_CURRENCY: z.string().default('INR'),
+  STORE_RAW_PAYLOADS: z
+    .preprocess(emptyToUndefined, z.enum(['true', 'false']).default('true'))
+    .transform((v) => v === 'true'),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+});
+
+export type Config = z.infer<typeof schema> & { toolArgs: Record<string, Record<string, unknown>> };
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const parsed = schema.parse(env);
+  let toolArgs: Record<string, Record<string, unknown>> = {};
+  if (parsed.INDMONEY_TOOL_ARGS) {
+    try {
+      toolArgs = JSON.parse(parsed.INDMONEY_TOOL_ARGS);
+    } catch {
+      throw new Error('INDMONEY_TOOL_ARGS must be valid JSON');
+    }
+  }
+  return { ...parsed, toolArgs };
+}
+
+/** Configuration problems that block live INDmoney access, shown on the Data Connections page. */
+export function missingLiveConfig(config: Config): string[] {
+  if (config.INDMONEY_MODE !== 'live') return [];
+  const missing: string[] = [];
+  if (!config.INDMONEY_ACCESS_TOKEN && !config.TOKEN_ENCRYPTION_KEY) {
+    missing.push('TOKEN_ENCRYPTION_KEY (needed to store OAuth tokens), or INDMONEY_ACCESS_TOKEN');
+  }
+  return missing;
+}

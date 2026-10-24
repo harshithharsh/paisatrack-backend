@@ -1,0 +1,111 @@
+import { randomBytes } from 'node:crypto';
+import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type {
+  OAuthClientInformationMixed,
+  OAuthClientMetadata,
+  OAuthTokens,
+} from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { Repository } from '../repositories/types.js';
+import type { SecretBox } from '../security/crypto.js';
+
+export const OAUTH_KEYS = {
+  client: 'indmoney.client',
+  tokens: 'indmoney.tokens',
+  verifier: 'indmoney.code_verifier',
+  state: 'indmoney.state',
+  discovery: 'indmoney.discovery',
+} as const;
+
+/**
+ * Server-side OAuth 2.1 (PKCE + dynamic client registration) state for the INDmoney MCP server.
+ * Everything is encrypted with SecretBox before it reaches Postgres, and nothing here is ever
+ * returned to the frontend. The browser only sees the authorization URL.
+ */
+export class PersistentOAuthProvider implements OAuthClientProvider {
+  /** Set when the SDK asks us to send the user to INDmoney's sign-in page. */
+  pendingAuthorizationUrl: URL | null = null;
+
+  constructor(
+    private readonly repo: Repository,
+    private readonly box: SecretBox,
+    private readonly callbackUrl: string,
+    private readonly scope: string,
+  ) {}
+
+  get redirectUrl() {
+    return this.callbackUrl;
+  }
+
+  get clientMetadata(): OAuthClientMetadata {
+    return {
+      client_name: 'Personal Finance Dashboard (local, read-only)',
+      redirect_uris: [this.callbackUrl],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'client_secret_post',
+      scope: this.scope,
+    };
+  }
+
+  private async read<T>(key: string): Promise<T | undefined> {
+    const sealed = await this.repo.getSecret(key);
+    return sealed ? (JSON.parse(this.box.decrypt(sealed)) as T) : undefined;
+  }
+
+  private async write(key: string, value: unknown) {
+    await this.repo.setSecret(key, this.box.encrypt(JSON.stringify(value)));
+  }
+
+  async state() {
+    const state = randomBytes(24).toString('base64url');
+    await this.write(OAUTH_KEYS.state, state);
+    return state;
+  }
+
+  async expectedState() {
+    return this.read<string>(OAUTH_KEYS.state);
+  }
+
+  async clientInformation() {
+    const stored = await this.read<{ redirect: string; info: OAuthClientInformationMixed }>(OAUTH_KEYS.client);
+    // A registration made for a different callback URL cannot be reused.
+    return stored && stored.redirect === this.callbackUrl ? stored.info : undefined;
+  }
+
+  async saveClientInformation(info: OAuthClientInformationMixed) {
+    await this.write(OAUTH_KEYS.client, { redirect: this.callbackUrl, info });
+  }
+
+  async tokens() {
+    return this.read<OAuthTokens>(OAUTH_KEYS.tokens);
+  }
+
+  async saveTokens(tokens: OAuthTokens) {
+    await this.write(OAUTH_KEYS.tokens, tokens);
+  }
+
+  async redirectToAuthorization(url: URL) {
+    this.pendingAuthorizationUrl = url;
+  }
+
+  async saveCodeVerifier(verifier: string) {
+    await this.write(OAUTH_KEYS.verifier, verifier);
+  }
+
+  async codeVerifier() {
+    const v = await this.read<string>(OAUTH_KEYS.verifier);
+    if (!v) throw new Error('No PKCE code verifier stored; start the INDmoney sign-in again.');
+    return v;
+  }
+
+  async invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery') {
+    const map = {
+      all: Object.values(OAUTH_KEYS),
+      client: [OAUTH_KEYS.client],
+      tokens: [OAUTH_KEYS.tokens],
+      verifier: [OAUTH_KEYS.verifier],
+      discovery: [OAUTH_KEYS.discovery],
+    };
+    await this.repo.deleteSecrets([...map[scope]]);
+  }
+}
