@@ -26,9 +26,17 @@ export function computeSummary(
   const coveredCurrent = covered.length ? sum(covered.map((h) => h.currentValue!)) : null;
   const totalProfitLoss = computeProfitLoss(coveredCurrent, totalInvested);
 
+  // Day change only over holdings that report it; yesterday's value = today's − change.
+  const withDay = withCurrent.filter((h) => h.dayChange !== null && h.dayChange !== undefined);
+  const dayChange = withDay.length ? sum(withDay.map((h) => h.dayChange!)) : null;
+  const yesterday = withDay.length ? sum(withDay.map((h) => h.currentValue! - h.dayChange!)) : null;
+
   return {
     currency: 'INR',
     holdingsCount: holdings.length,
+    dayChange,
+    dayChangePct: safePct(dayChange, yesterday),
+    dayChangeCoverage: withDay.length,
     totalCurrentValue,
     totalInvested,
     totalProfitLoss,

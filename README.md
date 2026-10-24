@@ -52,6 +52,7 @@ cd backend && npx tsx scripts/probe.ts networth_holdings asset_type=MF
 - **Goal status:** each goal records its starting amount and date. *On track* means the current amount is at or above a straight line from that start to the target on the target date (with 0.5% of target as tolerance); otherwise it is *Behind*, with the shortfall shown. *Achieved* and *Past target date* take priority. Changing a goal's asset types restarts its pace from today.
 - **Switching goals on/off:** each goal has an on/off switch. A goal switched off is *Paused*: it stays on the Goals page with its saved amount, but it leaves the Dashboard, has no pace or monthly target, and is skipped in overlap warnings.
 - **Closing goals:** an *Achieved* goal can be closed. That freezes its final amount, takes it off the Dashboard and moves it to "Closed goals", where it can be reopened.
+- **Day change** comes from INDmoney's `one_day_change` (INR) per holding. The summary sums it over the holdings that report it and gives the % against yesterday's value of those holdings (today's value − change). Asset-type total rows have no day change.
 - **Net worth** is shown only when INDmoney reports it in `networth_snapshot`. It is never calculated from investments alone.
 - **Performance chart:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, labelled as such. It appears after two or more syncs.
 
@@ -125,7 +126,7 @@ When there is no data yet, responses have `available: false` and a `reason`.
 npm test
 ```
 
-Vitest, 61 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
+Vitest, 63 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
 
 ## Layout
 

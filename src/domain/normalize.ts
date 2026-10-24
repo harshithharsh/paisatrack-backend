@@ -15,6 +15,7 @@ const ALIASES = {
   symbol: ['investmentcode', 'symbol', 'ticker', 'indkey', 'isin', 'tradingsymbol', 'nsesymbol', 'bsecode'],
   assetType: ['assetclass', 'assettype', 'asset', 'instrumenttype', 'category', 'holdingtype', 'segment', 'type'],
   quantity: ['totalunits', 'units', 'quantity', 'qty', 'shares', 'unitsheld', 'balanceunits'],
+  dayChange: ['onedaychange', 'daychange'],
   invested: ['investedamount', 'invested', 'investedvalue', 'investmentvalue', 'investmentamount', 'costvalue',
     'totalinvested', 'buyvalue', 'costbasis', 'investedamt'],
   current: ['currentvalue', 'marketvalue', 'currentamount', 'presentvalue', 'currentval', 'value', 'valuation'],
@@ -24,10 +25,10 @@ const ALIASES = {
 
 /** Fields the source may send that we intentionally do not use (we recompute P&L ourselves). */
 const KNOWN_IGNORED = ['pnl', 'profitloss', 'gain', 'pnlpercent', 'pnlpct', 'returnpercent', 'gainpercent', 'xirr',
-  'unitprice', 'ltp', 'nav', 'price', 'currentprice', 'avgprice', 'averageprice', 'buyprice', 'id', 'daychange',
+  'unitprice', 'ltp', 'nav', 'price', 'currentprice', 'avgprice', 'averageprice', 'buyprice', 'id',
   'daychangepercent', 'sector', 'marketcap', 'logo', 'icon', 'percentage', 'weight', 'allocation',
   // INDmoney networth_holdings fields we deliberately do not use:
-  'totalpnl', 'holdingpercent', 'onedaychange', 'onedaychangepercentage', 'assetclassl2',
+  'totalpnl', 'holdingpercent', 'onedaychangepercentage', 'assetclassl2',
   'investedvalueusd', 'currentvalueusd', 'onedaychangeusd', 'pnlper'];
 
 /** Display names for INDmoney's asset_type codes (networth_holdings enum). */
@@ -188,6 +189,7 @@ export function normalizeHoldings(
       currentValue: toNumber(pick(row, 'current')?.value),
       profitLoss: null,
       returnPct: null,
+      dayChange: toNumber(pick(row, 'dayChange')?.value),
     };
     // INDmoney returns invested_amount = 0 when a linked broker does not share cost basis.
     // A zero cost against a positive value is "unknown", not a 100% gain.
@@ -208,6 +210,7 @@ export function normalizeHoldings(
       existing.quantity = add(existing.quantity, h.quantity);
       existing.investedAmount = add(existing.investedAmount, h.investedAmount);
       existing.currentValue = add(existing.currentValue, h.currentValue);
+      existing.dayChange = add(existing.dayChange ?? null, h.dayChange ?? null);
     } else {
       byKey.set(key, h);
     }

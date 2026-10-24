@@ -86,3 +86,18 @@ describe('computeAllocation', () => {
     expect(computeAllocation([h({ currentValue: 0 })])).toEqual([]);
   });
 });
+
+describe('day change', () => {
+  it('sums reported day change and computes % against yesterday\'s value', () => {
+    const s = computeSummary([
+      h({ currentValue: 1100, dayChange: 100 }),
+      h({ currentValue: 500, dayChange: -50 }),
+      h({ currentValue: 300, dayChange: null }),
+    ]);
+    expect(s.dayChange).toBe(50);
+    // yesterday = (1100-100) + (500+50) = 1550
+    expect(s.dayChangePct).toBeCloseTo(3.23, 2);
+    expect(s.dayChangeCoverage).toBe(2);
+    expect(computeSummary([h({ dayChange: null })]).dayChange).toBeNull();
+  });
+});

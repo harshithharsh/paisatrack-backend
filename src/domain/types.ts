@@ -16,6 +16,8 @@ export interface Holding {
   profitLoss: number | null;
   /** Profit/Loss ÷ Invested × 100, only when Invested > 0. */
   returnPct: number | null;
+  /** Change in current value since the previous trading day, as INDmoney reports it. null when not provided. */
+  dayChange?: number | null;
   /** 'manual' for investments the user added by hand; absent means it came from INDmoney. */
   source?: 'indmoney' | 'manual';
 }
@@ -37,6 +39,11 @@ export interface PortfolioSummary {
   };
   /** Only when INDmoney itself reports it; never computed from investments alone. */
   netWorth: { value: number; source: 'reported_by_indmoney' } | null;
+  /** Sum of reported one-day changes, over the holdings that report one (see dayChangeCoverage). */
+  dayChange?: number | null;
+  /** dayChange ÷ (yesterday's value of those holdings) × 100. */
+  dayChangePct?: number | null;
+  dayChangeCoverage?: number;
   /** Hand-entered investments included in the totals above (not in INDmoney's net worth). */
   manual?: { count: number; currentValue: number };
   liabilities: { value: number; source: 'reported_by_indmoney' } | null;

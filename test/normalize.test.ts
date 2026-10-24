@@ -78,6 +78,12 @@ describe('INDmoney networth_holdings shape', () => {
     expect(report.unmappedFields).toEqual([]);
   });
 
+  it('captures one_day_change (INR) and ignores the USD variant', () => {
+    const { holdings, report } = normalizeHoldings([{ payload: { holdings: [indmoneyRow({ one_day_change: 12.5, one_day_change_usd: 0.15 })] } }]);
+    expect(holdings[0].dayChange).toBe(12.5);
+    expect(report.unmappedFields).toEqual([]);
+  });
+
   it('reads only the holdings array, not open orders or positions', () => {
     const { holdings } = normalizeHoldings([{
       payload: {
