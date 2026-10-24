@@ -1,0 +1,160 @@
+# PaisaTrack backend
+
+The API behind PaisaTrack: a read-only INDmoney portfolio dashboard.
+
+- Node.js 22, Express, TypeScript, the official MCP TypeScript SDK
+- PostgreSQL for encrypted OAuth tokens, sync history, holdings snapshots, goals and manual investments
+- Data source: INDmoney's official MCP server, `https://mcp.indmoney.com/mcp`
+
+Access to INDmoney is read-only. There is no trade, order or transfer code, and only an allowlist of read-only portfolio tools is called. The only data the API writes is to its own tables (goals and manual investments).
+
+## What the INDmoney MCP server provides
+
+The integration is based on probes of the live server and on INDmoney's page (https://www.indmoney.com/mcp):
+
+| Item | Finding |
+|---|---|
+| Transport | Streamable HTTP at `https://mcp.indmoney.com/mcp` (unauthenticated calls return 401) |
+| Auth | OAuth 2.1 with PKCE (S256), dynamic client registration (`/register`), refresh tokens. You sign in with mobile, OTP and MPIN on INDmoney's page. |
+| Scopes | `portfolio:read`, `market:read`. This app requests only `portfolio:read`. |
+| Portfolio tools used | `networth_holdings` (rows with units, invested, current value, P&L, broker, asset class) and `networth_snapshot` (totals, allocation, liabilities) |
+| Other tools | Market data (`get_indian_stocks_*`, `get_mf_*`, `get_us_stocks_details`), `user_watchlist`, SIP tools. The app lists them but does not call them. |
+| Not provided | Portfolio history, tax reports, dedicated bank balances, external US brokerages. Invested amount can be "unknown" for some linked brokers. |
+
+INDmoney does not publish response schemas. The facts below come from a live sync and are built into the adapter:
+
+- **Holdings are per asset type.** `networth_holdings` requires `asset_type` (one of 16 codes such as `IND_STOCK`, `MF`, `US_STOCK`, `RE`). The backend calls it once for each asset type listed in `networth_snapshot.investments`.
+- **Codes differ between tools.** The snapshot calls Indian stocks `STOCK`, while the holdings tool expects `IND_STOCK`. `GOLD`, `OTHERS`, `CASH_INVESTMENTS` and `STRUCTURED_BONDS` have no holdings code at all. Each of these is shown as one row named "… (total, no position detail)", taken from the snapshot's totals, so the dashboard's totals still match INDmoney's.
+- **JSON comes inside a string**, e.g. `{"result": "{...}"}`. The adapter unwraps it.
+- **Rows are read only from `holdings`.** Open orders and F&O legs in the `IND_STOCK` response are not counted. F&O legs are flagged in the sync warnings.
+- **`invested_amount: 0` means unknown cost** for linked brokers. With a positive value, it is shown as *Unavailable* instead of counting the whole value as profit.
+- **Rate limit:** 30 cost units per minute per tool, and each `networth_holdings` call costs 2. Calls run one at a time and retry after the server's `retry_after_seconds`. If an asset type still fails, its snapshot total is shown instead and a warning asks you to refresh again.
+- **Cross-check:** after each sync, the summed current value is compared with INDmoney's `total_current_value`, and a warning appears if they differ by more than 1%.
+
+The Data Connections page lists every discovered tool with its required arguments, plus a field-mapping report. Raw responses are stored in `raw_payloads`. To print a tool's response shape (keys and types only, no amounts):
+
+```bash
+cd backend && npx tsx scripts/probe.ts networth_holdings asset_type=MF
+```
+
+## Financial rules
+
+- **Profit/Loss** = Current value − Invested, only when both are present.
+- **Return %** = P/L ÷ Invested × 100, only when Invested > 0.
+- **Portfolio totals:** Invested and P/L cover only holdings that have both values. The cards show coverage, for example "6 of 7 holdings report an invested amount".
+- **Allocation** = asset-class current value ÷ total current value of INR holdings × 100.
+- **Missing values** show as *Unavailable*, never as ₹0.
+- **Currency:** Holdings in other currencies are listed but excluded from INR totals, because no exchange rate is available. Rows with no currency field are treated as `DEFAULT_CURRENCY` (INR), and this is flagged as a warning.
+- **Duplicates:** Identical rows are dropped. Rows for the same instrument, broker and currency are merged as lots; if any lot is missing a value, the merged value is unknown.
+- **Liabilities** (loans and credit card dues) are shown exactly as INDmoney reports them in `networth_snapshot.liabilities`, with a warning if the listed accounts don't add up to the reported total. A missing due date or loan type shows as unavailable.
+- **Manual investments** (Investments page → *Add investment*) are for anything INDmoney doesn't track, such as an FD at another bank or physical gold. They're stored in Postgres and merged into holdings, totals, allocation and goals, and marked *Manual* everywhere. INDmoney's reported net worth doesn't include them, so the Net worth card shows how much it leaves out.
+- **Goals** are set in this app and stored in Postgres, because INDmoney's MCP server has no goals tool. A goal's current amount is the summed current value of the INDmoney asset types and/or specific holdings you pick (for example one mutual fund). Each holding counts once, even if it matches both a chosen asset type and a tag. A tagged holding that disappears from a later sync counts as ₹0 and is flagged. The monthly amount needed is the remaining amount ÷ whole calendar months left, assuming no investment returns. If an asset type counts toward more than one goal, a warning says its full value counts in each.
+- **Goal status:** each goal records its starting amount and date. *On track* means the current amount is at or above a straight line from that start to the target on the target date (with 0.5% of target as tolerance); otherwise it is *Behind*, with the shortfall shown. *Achieved* and *Past target date* take priority. Changing a goal's asset types restarts its pace from today.
+- **Switching goals on/off:** each goal has an on/off switch. A goal switched off is *Paused*: it stays on the Goals page with its saved amount, but it leaves the Dashboard, has no pace or monthly target, and is skipped in overlap warnings.
+- **Closing goals:** an *Achieved* goal can be closed. That freezes its final amount, takes it off the Dashboard and moves it to "Closed goals", where it can be reopened.
+- **Net worth** is shown only when INDmoney reports it in `networth_snapshot`. It is never calculated from investments alone.
+- **Performance chart:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, labelled as such. It appears after two or more syncs.
+
+## Setup
+
+Requirements: Node.js 20+ (tested on 22.14) and PostgreSQL 14+ (tested on 16).
+
+```bash
+brew services start postgresql@16      # or: pg_ctl -D /opt/homebrew/var/postgresql@16 start
+createdb finance_dashboard             # or restore paisatrack-data (see that repo)
+npm install
+cp .env.example .env
+openssl rand -base64 32                # paste into TOKEN_ENCRYPTION_KEY in .env
+```
+
+If `pg_ctl` fails with "postmaster became multithreaded during startup", prefix it with `LC_ALL=en_US.UTF-8`.
+
+## Run
+
+```bash
+npm run dev      # http://localhost:4000 (applies the DB schema on start)
+```
+
+Then start [paisatrack-frontend](https://github.com/harshithharsh/paisatrack-frontend), open http://localhost:5173 and go to **Data Connections**:
+
+1. Click **Connect INDmoney**. Sign in on INDmoney's page and approve the consent screen. You are redirected back to the app.
+2. Click **Test Connection** to list the server's tools.
+3. Click **Refresh Data**. The backend calls the portfolio tools, normalises the results, stores a snapshot in Postgres, and the dashboard reloads.
+
+**Mock mode (UI development only):** set `INDMONEY_MODE=mock` in `.env`. Every response then carries `dataSource: "mock"`, a banner on every page says the data is invented, and mock rows are stored apart from live data.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health` | API and database status |
+| GET | `/api/dashboard/summary` | Totals, coverage, reported net worth, sync notes |
+| GET | `/api/portfolio/holdings` | Normalised holdings |
+| GET | `/api/portfolio/allocation` | Allocation by asset class |
+| GET | `/api/portfolio/liabilities` | Loans and credit card dues as reported in `networth_snapshot` |
+| GET | `/api/portfolio/performance` | Local sync history (`available: false` until 2 syncs) |
+| GET/POST | `/api/investments/manual` | List or add a manual investment `{ name, assetType, currentValue, investedAmount?, quantity? }` |
+| PUT/DELETE | `/api/investments/manual/:id` | Update or delete a manual investment |
+| GET | `/api/goals` | Your goals with progress from the latest sync, plus available asset types |
+| POST | `/api/goals` | Create a goal `{ name, targetAmount, targetDate, assetTypes, holdings: [{ key, name, assetType }] }` |
+| PUT | `/api/goals/:id` | Update a goal |
+| DELETE | `/api/goals/:id` | Delete a goal |
+| POST | `/api/goals/:id/close` | Close an achieved goal (409 if not achieved) |
+| POST | `/api/goals/:id/reopen` | Reopen a closed goal |
+| PATCH | `/api/goals/:id/enabled` | Switch a goal on or off `{ enabled: boolean }` |
+| GET | `/api/connections/indmoney` | Status, auth method, last/last-successful sync, discovered tools |
+| POST | `/api/connections/indmoney/test` | Connect and list tools |
+| POST | `/api/connections/indmoney/authorize` | Start OAuth; returns the INDmoney sign-in URL |
+| GET | `/api/connections/indmoney/callback` | OAuth redirect target |
+| POST | `/api/connections/indmoney/disconnect` | Delete the stored tokens |
+| POST | `/api/sync/refresh` | Run a sync (409 if one is already running) |
+
+When there is no data yet, responses have `available: false` and a `reason`.
+
+## Security
+
+- OAuth tokens, the client registration and the PKCE verifier are encrypted with AES-256-GCM (`TOKEN_ENCRYPTION_KEY`) before they are stored in Postgres.
+- No token or secret is returned by any API route. Log metadata is redacted, and bearer tokens are stripped from error messages.
+- The OAuth `state` parameter is checked on callback. CORS allows only `FRONTEND_URL`.
+- The frontend has no secrets. It only talks to `/api`.
+- `INDMONEY_ACCESS_TOKEN` is an optional alternative to OAuth if you already have a token.
+
+## Tests
+
+```bash
+npm test
+```
+
+Vitest, 61 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
+
+## Layout
+
+```
+src/
+  config.ts            env validation
+  db/                  schema.sql, pool + migrate
+  repositories/        Postgres + in-memory repositories
+  mcp/                 INDmoney MCP adapter, OAuth provider, mock source
+  domain/              normalisation, financial calculations, goals, manual investments
+  services/            sync orchestration, portfolio view (INDmoney + manual)
+  routes/              REST endpoints
+scripts/probe.ts       print an INDmoney tool's response shape (keys and types only)
+test/                  Vitest suites
+```
+
+## Related repositories
+
+| Repo | What's in it |
+|---|---|
+| [paisatrack-frontend](https://github.com/harshithharsh/paisatrack-frontend) | React web app |
+| [paisatrack-backend](https://github.com/harshithharsh/paisatrack-backend) | API, INDmoney MCP adapter, PostgreSQL schema |
+| [paisatrack-data](https://github.com/harshithharsh/paisatrack-data) | PostgreSQL data snapshot (private, personal financial data) |
+
+To work on everything at once, clone the three side by side:
+
+```bash
+mkdir paisatrack && cd paisatrack
+gh repo clone harshithharsh/paisatrack-frontend frontend
+gh repo clone harshithharsh/paisatrack-backend backend
+gh repo clone harshithharsh/paisatrack-data db
+```
