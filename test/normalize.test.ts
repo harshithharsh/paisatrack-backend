@@ -104,6 +104,24 @@ describe('INDmoney networth_holdings shape', () => {
     expect(report.warnings.some((w) => w.includes('invested amount of 0'))).toBe(true);
   });
 
+  it('treats invested = current value at a linked broker as unknown cost, not breakeven', () => {
+    const { holdings, report } = normalizeHoldings([{ payload: { holdings: [
+      indmoneyRow({ investment: 'IRFC', investment_code: 'I1', broker: 'Upstox', invested_amount: 2084.6, market_value: 2084.6 }),
+      indmoneyRow({ investment: 'HDFC Bank', investment_code: 'H1', broker: 'Hdfc Securities', invested_amount: 500, market_value: 500 }),
+      indmoneyRow({ investment: 'Own', investment_code: 'O1', broker: 'INDmoney', invested_amount: 700, market_value: 700 }),
+      indmoneyRow({ investment: 'Real cost', investment_code: 'R1', broker: 'Upstox', invested_amount: 900, market_value: 1000 }),
+      indmoneyRow({ investment: 'EPF', investment_code: null, broker: null, invested_amount: 300, market_value: 300 }),
+    ] } }]);
+    const byName = Object.fromEntries(holdings.map((h) => [h.assetName, h]));
+    expect(byName.IRFC).toMatchObject({ investedAmount: null, profitLoss: null, returnPct: null });
+    expect(byName['HDFC Bank'].investedAmount).toBeNull();
+    // INDmoney's own broker, real cost data, and non-broker assets are left alone
+    expect(byName.Own).toMatchObject({ investedAmount: 700, profitLoss: 0 });
+    expect(byName['Real cost']).toMatchObject({ investedAmount: 900, profitLoss: 100 });
+    expect(byName.EPF.investedAmount).toBe(300);
+    expect(report.warnings.some((w) => w.startsWith('2 holding(s) at linked brokers'))).toBe(true);
+  });
+
   it('uses INR fields for US stocks and ignores the USD duplicates', () => {
     const { holdings, report } = normalizeHoldings([{
       payload: { holdings: [indmoneyRow({ invested_value_usd: 12, current_value_usd: 18 })] },

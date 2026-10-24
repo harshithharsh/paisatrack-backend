@@ -31,6 +31,10 @@ const KNOWN_IGNORED = ['pnl', 'profitloss', 'gain', 'pnlpercent', 'pnlpct', 'ret
   'totalpnl', 'holdingpercent', 'onedaychangepercentage', 'assetclassl2',
   'investedvalueusd', 'currentvalueusd', 'onedaychangeusd', 'pnlper'];
 
+/** Brokers INDmoney itself operates; anything else named is a linked external broker. */
+const INDMONEY_BROKERS = new Set(['indmoney', 'indstocks']);
+export const isLinkedBroker = (broker: string | null) => !!broker && !INDMONEY_BROKERS.has(broker.trim().toLowerCase());
+
 /** Display names for INDmoney's asset_type codes (networth_holdings enum). */
 export const INDMONEY_ASSET_LABELS: Record<string, string> = {
   IND_STOCK: 'Indian Stocks', MF: 'Mutual Funds', US_STOCK: 'US Stocks', BOND: 'Bonds', EPF: 'EPF', NPS: 'NPS',
@@ -156,6 +160,7 @@ export function normalizeHoldings(
   let mergedLots = 0;
 
   let zeroCost = 0;
+  let costEqualsValue = 0;
   for (const { row, contextType, forcedType } of rows) {
     for (const k of Object.keys(row)) if (!mappedAliases.has(normKey(k))) unmapped.add(k);
 
@@ -197,6 +202,14 @@ export function normalizeHoldings(
       h.investedAmount = null;
       zeroCost++;
     }
+    // For linked brokers (Upstox, HDFC Securities, …) INDmoney also fills invested_amount with the
+    // current market value when it has no cost data. An exact match on a market-priced holding at an
+    // external broker means "cost unknown", not breakeven.
+    if (isLinkedBroker(h.broker) && h.investedAmount !== null && h.currentValue !== null && h.currentValue > 0 &&
+        h.investedAmount === h.currentValue) {
+      h.investedAmount = null;
+      costEqualsValue++;
+    }
 
     const key = [h.assetType, h.symbol ?? h.assetName, h.broker ?? '', h.currency].join('|').toLowerCase();
     h.id = createHash('sha1').update(key).digest('hex').slice(0, 12);
@@ -221,6 +234,11 @@ export function normalizeHoldings(
     return { ...h, profitLoss, returnPct: computeReturnPct(profitLoss, h.investedAmount) };
   });
 
+  if (costEqualsValue > 0) {
+    warnings.push(
+      `${costEqualsValue} holding(s) at linked brokers reported an invested amount equal to today's value (no cost data shared with INDmoney); treated as unknown cost.`,
+    );
+  }
   if (zeroCost > 0) {
     warnings.push(`${zeroCost} holding(s) reported an invested amount of 0 with a positive value; treated as unknown cost.`);
   }

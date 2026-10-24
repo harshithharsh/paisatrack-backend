@@ -28,6 +28,7 @@ INDmoney does not publish response schemas. The facts below come from a live syn
 - **JSON comes inside a string**, e.g. `{"result": "{...}"}`. The adapter unwraps it.
 - **Rows are read only from `holdings`.** Open orders and F&O legs in the `IND_STOCK` response are not counted. F&O legs are flagged in the sync warnings.
 - **`invested_amount: 0` means unknown cost** for linked brokers. With a positive value, it is shown as *Unavailable* instead of counting the whole value as profit.
+- **Invested equal to today's value at a linked broker also means unknown cost.** For holdings at external brokers (Upstox, HDFC Securities, …) INDmoney fills `invested_amount` with the current market value when the broker doesn't share cost data. An exact match is treated as *Unavailable* rather than ₹0 profit; holdings at INDmoney itself and non-broker assets (EPF, savings, …) are left as reported.
 - **Rate limit:** 30 cost units per minute per tool, and each `networth_holdings` call costs 2. Calls run one at a time and retry after the server's `retry_after_seconds`. If an asset type still fails, its snapshot total is shown instead and a warning asks you to refresh again.
 - **Cross-check:** after each sync, the summed current value is compared with INDmoney's `total_current_value`, and a warning appears if they differ by more than 1%.
 
@@ -126,7 +127,7 @@ When there is no data yet, responses have `available: false` and a `reason`.
 npm test
 ```
 
-Vitest, 63 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
+Vitest, 64 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
 
 ## Layout
 
