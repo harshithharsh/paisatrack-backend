@@ -101,3 +101,6 @@ CREATE TABLE IF NOT EXISTS manual_investments (
 
 -- One-day change in value per holding, as INDmoney reports it (one_day_change, INR).
 ALTER TABLE holdings ADD COLUMN IF NOT EXISTS day_change NUMERIC;
+
+-- Where a holding came from ('indmoney' or 'upstox'); NULL for older rows (= INDmoney).
+ALTER TABLE holdings ADD COLUMN IF NOT EXISTS source TEXT;

@@ -3,6 +3,7 @@ import { missingLiveConfig, type Config } from '../config.js';
 import { logger } from '../logger.js';
 import { AuthorizationRequiredError, NotConfiguredError, type PortfolioSource } from '../mcp/types.js';
 import type { Repository } from '../repositories/types.js';
+import { UpstoxError, type UpstoxClient } from '../upstox/client.js';
 import { portfolioView } from '../services/portfolioView.js';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
@@ -11,6 +12,7 @@ export interface ApiDeps {
   repo: Repository;
   source: PortfolioSource;
   sync: SyncService;
+  upstox: UpstoxClient;
 }
 
 type Handler = (req: Request, res: Response) => Promise<unknown>;
@@ -18,7 +20,7 @@ const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) 
 
 const NO_DATA_REASON = 'No data has been synced yet. Connect INDmoney and press Refresh Data.';
 
-export function apiRouter({ config, repo, source, sync }: ApiDeps): Router {
+export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Router {
   const r = Router();
 
   r.get('/health', wrap(async (_req, res) => {
@@ -176,6 +178,34 @@ export function apiRouter({ config, repo, source, sync }: ApiDeps): Router {
     await source.disconnect();
     sync.lastKnownTools = [];
     res.json({ ok: true });
+  }));
+
+  r.get('/connections/upstox', wrap(async (_req, res) => {
+    const lastOk = await repo.lastSuccessfulSync(source.dataSource);
+    const last = lastOk?.report?.upstox ?? null;
+    res.json({
+      provider: 'Upstox',
+      configured: upstox.configured,
+      tokenExpiresAt: upstox.expiresAt,
+      status: !upstox.configured ? 'not_configured' : last?.status === 'ok' ? 'connected' : last?.status === 'error' ? 'error' : 'configured',
+      lastSync: last && lastOk ? { at: lastOk.finishedAt, ...last } : null,
+      endpoint: 'GET /v2/portfolio/long-term-holdings',
+    });
+  }));
+
+  r.post('/connections/upstox/test', wrap(async (_req, res) => {
+    const started = Date.now();
+    try {
+      const rows = await upstox.longTermHoldings();
+      res.json({ ok: true, latencyMs: Date.now() - started, holdings: rows.length });
+    } catch (err) {
+      const kind = err instanceof UpstoxError ? err.kind : 'upstream';
+      res.status(kind === 'not_configured' ? 400 : kind === 'unauthorized' ? 401 : kind === 'forbidden' ? 403 : 502).json({
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: { code: kind, message: safeMessage(err) },
+      });
+    }
   }));
 
   r.post('/sync/refresh', wrap(async (_req, res) => {

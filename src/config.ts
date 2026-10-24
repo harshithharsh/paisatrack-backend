@@ -13,6 +13,9 @@ const schema = z.object({
   INDMONEY_SCOPES: z.string().default('portfolio:read'),
   TOKEN_ENCRYPTION_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
   INDMONEY_ACCESS_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
+  /** Upstox analytics token (read-only, 1 year). Portfolio calls need your static IP whitelisted at Upstox. */
+  UPSTOX_ANALYTICS_TOKEN: z.preprocess(emptyToUndefined, z.string().optional()),
+  UPSTOX_API_BASE: z.string().url().default('https://api.upstox.com'),
   INDMONEY_TOOL_ARGS: z.preprocess(emptyToUndefined, z.string().optional()),
   DEFAULT_CURRENCY: z.string().default('INR'),
   STORE_RAW_PAYLOADS: z

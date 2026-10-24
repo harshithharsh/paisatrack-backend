@@ -101,3 +101,20 @@ describe('day change', () => {
     expect(computeSummary([h({ dayChange: null })]).dayChange).toBeNull();
   });
 });
+
+describe('financial-assets totals', () => {
+  it('leave out real estate and vehicles, so one property does not dominate the return', () => {
+    const s = computeSummary([
+      h({ assetType: 'Real Estate', investedAmount: 175000, currentValue: 80000000 }),
+      h({ assetType: 'Vehicles', investedAmount: 400000, currentValue: 400000 }),
+      h({ assetType: 'Gold', investedAmount: 100000, currentValue: 130000 }),
+      h({ assetType: 'Indian Stocks', investedAmount: null, currentValue: 50000 }),
+    ]);
+    expect(s.returnPct).toBeGreaterThan(10000);
+    expect(s.financial).toEqual({
+      totalCurrentValue: 180000, totalInvested: 100000, totalProfitLoss: 30000, returnPct: 30,
+      withCurrentValue: 2, withCostBasis: 1,
+    });
+    expect(computeSummary([h({ assetType: 'Real Estate' })]).financial).toBeNull();
+  });
+});

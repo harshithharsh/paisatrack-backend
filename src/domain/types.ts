@@ -19,7 +19,18 @@ export interface Holding {
   /** Change in current value since the previous trading day, as INDmoney reports it. null when not provided. */
   dayChange?: number | null;
   /** 'manual' for investments the user added by hand; absent means it came from INDmoney. */
-  source?: 'indmoney' | 'manual';
+  source?: 'indmoney' | 'manual' | 'upstox';
+}
+
+/** Totals over a subset of holdings (e.g. financial assets: everything except real estate and vehicles). */
+export interface FinancialTotals {
+  totalCurrentValue: number | null;
+  totalInvested: number | null;
+  totalProfitLoss: number | null;
+  /** Absolute return since purchase (not annualised): P&L ÷ invested × 100. */
+  returnPct: number | null;
+  withCurrentValue: number;
+  withCostBasis: number;
 }
 
 export interface PortfolioSummary {
@@ -39,6 +50,8 @@ export interface PortfolioSummary {
   };
   /** Only when INDmoney itself reports it; never computed from investments alone. */
   netWorth: { value: number; source: 'reported_by_indmoney' } | null;
+  /** Same figures for financial assets only (real estate and vehicles excluded). */
+  financial?: FinancialTotals | null;
   /** Sum of reported one-day changes, over the holdings that report one (see dayChangeCoverage). */
   dayChange?: number | null;
   /** dayChange ÷ (yesterday's value of those holdings) × 100. */
@@ -78,10 +91,20 @@ export interface AllocationSlice {
   holdingsCount: number;
 }
 
+/** Outcome of the optional Upstox fetch during a sync. */
+export interface UpstoxSyncResult {
+  status: 'ok' | 'error' | 'not_configured';
+  holdings: number;
+  /** INDmoney rows for Upstox that the Upstox data replaced. */
+  replaced: number;
+  error: string | null;
+}
+
 export interface NormalizationReport {
   holdingsFound: number;
   duplicatesRemoved: number;
   mergedLots: number;
   unmappedFields: string[];
   warnings: string[];
+  upstox?: UpstoxSyncResult;
 }

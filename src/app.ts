@@ -7,6 +7,7 @@ import type { PortfolioSource } from './mcp/types.js';
 import type { Repository } from './repositories/types.js';
 import { apiRouter, errorHandler } from './routes/api.js';
 import { goalsRouter } from './routes/goals.js';
+import { UpstoxClient } from './upstox/client.js';
 import { manualInvestmentsRouter } from './routes/manualInvestments.js';
 import { SyncService } from './services/syncService.js';
 
@@ -18,11 +19,13 @@ export function createApp(
   config: Config,
   repo: Repository,
   source: PortfolioSource = createSource(config, repo),
-  options: { today?: () => string } = {},
+  options: { today?: () => string; upstox?: UpstoxClient } = {},
 ) {
+  const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
   const sync = new SyncService(source, repo, {
     defaultCurrency: config.DEFAULT_CURRENCY,
     storeRawPayloads: config.STORE_RAW_PAYLOADS,
+    upstox,
   });
   const app = express();
   app.disable('x-powered-by');
@@ -32,7 +35,7 @@ export function createApp(
   // The only writes are to this app's own tables (goals, manual investments).
   app.use('/api/investments/manual', manualInvestmentsRouter(repo));
   app.use('/api/goals', goalsRouter({ repo, dataSource: source.dataSource, today: options.today }));
-  app.use('/api', apiRouter({ config, repo, source, sync }));
+  app.use('/api', apiRouter({ config, repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);
   return { app, sync };

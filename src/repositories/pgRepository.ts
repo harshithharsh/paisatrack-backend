@@ -121,10 +121,10 @@ export class PgRepository implements Repository {
       for (const h of s.holdings) {
         await client.query(
           `INSERT INTO holdings (snapshot_id, holding_key, asset_name, asset_type, symbol, broker, currency,
-             currency_assumed, quantity, invested_amount, current_value, profit_loss, return_pct, day_change)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+             currency_assumed, quantity, invested_amount, current_value, profit_loss, return_pct, day_change, source)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
           [snapshotId, h.id, h.assetName, h.assetType, h.symbol, h.broker, h.currency, h.currencyAssumed,
-            h.quantity, h.investedAmount, h.currentValue, h.profitLoss, h.returnPct, h.dayChange ?? null],
+            h.quantity, h.investedAmount, h.currentValue, h.profitLoss, h.returnPct, h.dayChange ?? null, h.source ?? null],
         );
       }
       await client.query('COMMIT');
@@ -171,6 +171,7 @@ export class PgRepository implements Repository {
       profitLoss: num(r.profit_loss),
       returnPct: num(r.return_pct),
       dayChange: num(r.day_change),
+      ...(r.source ? { source: r.source } : {}),
     }));
     return {
       syncRunId: s.sync_run_id,

@@ -1,5 +1,5 @@
 import { round, safePct } from './numbers.js';
-import type { AllocationSlice, Holding, PortfolioSummary } from './types.js';
+import type { AllocationSlice, FinancialTotals, Holding, PortfolioSummary } from './types.js';
 
 export function computeProfitLoss(current: number | null, invested: number | null): number | null {
   if (current === null || invested === null) return null;
@@ -11,6 +11,28 @@ export function computeReturnPct(profitLoss: number | null, invested: number | n
 }
 
 const isInr = (h: Holding) => h.currency === 'INR';
+
+/** Physical assets left out of "financial assets" figures (same rule as the dashboard switches). */
+export const PHYSICAL_ASSET_TYPES = new Set(['Real Estate', 'Vehicles']);
+
+/** Value, cost and absolute return over the INR holdings given; cost-based figures cover only holdings with a cost. */
+export function computeTotals(holdings: Holding[]): FinancialTotals {
+  const withCurrent = holdings.filter((h) => isInr(h) && h.currentValue !== null);
+  const covered = withCurrent.filter((h) => h.investedAmount !== null);
+  const sum = (xs: number[]) => round(xs.reduce((a, b) => a + b, 0), 2);
+  const totalCurrentValue = withCurrent.length ? sum(withCurrent.map((h) => h.currentValue!)) : null;
+  const totalInvested = covered.length ? sum(covered.map((h) => h.investedAmount!)) : null;
+  const coveredCurrent = covered.length ? sum(covered.map((h) => h.currentValue!)) : null;
+  const totalProfitLoss = computeProfitLoss(coveredCurrent, totalInvested);
+  return {
+    totalCurrentValue,
+    totalInvested,
+    totalProfitLoss,
+    returnPct: computeReturnPct(totalProfitLoss, totalInvested),
+    withCurrentValue: withCurrent.length,
+    withCostBasis: covered.length,
+  };
+}
 
 export function computeSummary(
   holdings: Holding[],
@@ -31,9 +53,13 @@ export function computeSummary(
   const dayChange = withDay.length ? sum(withDay.map((h) => h.dayChange!)) : null;
   const yesterday = withDay.length ? sum(withDay.map((h) => h.currentValue! - h.dayChange!)) : null;
 
+  const financialHoldings = holdings.filter((h) => !PHYSICAL_ASSET_TYPES.has(h.assetType));
+  const financial = financialHoldings.length ? computeTotals(financialHoldings) : null;
+
   return {
     currency: 'INR',
     holdingsCount: holdings.length,
+    financial,
     dayChange,
     dayChangePct: safePct(dayChange, yesterday),
     dayChangeCoverage: withDay.length,

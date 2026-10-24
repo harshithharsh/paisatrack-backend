@@ -38,6 +38,21 @@ The Data Connections page lists every discovered tool with its required argument
 cd backend && npx tsx scripts/probe.ts networth_holdings asset_type=MF
 ```
 
+## Upstox (optional)
+
+INDmoney gets no purchase cost for stocks held at Upstox. With an Upstox **analytics token**, the backend reads Upstox directly:
+
+- **Endpoint:** only `GET https://api.upstox.com/v2/portfolio/long-term-holdings`. The token is read-only, and the client has no order, GTT or funds code.
+- **Cost** = `average_price` × `quantity`. **Value** = `last_price` × `quantity`. **Day change** = (`last_price` − `close_price`) × `quantity`. Holdings with no quantity are skipped.
+- **Merge:** on each refresh, Upstox holdings **replace** INDmoney's Upstox rows, so nothing is counted twice. If Upstox fails (revoked token, IP not whitelisted, network), INDmoney's Upstox rows stay and the sync warning says why.
+- **Setup:**
+  1. Upstox **Developer Apps → Analytics → Generate Token** (valid 1 year; one per account).
+  2. Whitelist this machine's public **static IP** in the Upstox developer console. Portfolio calls with an analytics token are refused from any other IP.
+  3. Add `UPSTOX_ANALYTICS_TOKEN=…` to `.env` and restart.
+  4. On **Data Connections → Upstox**, click **Test Connection**, then **Refresh Data**.
+- **IPv4 only:** `api.upstox.com` also has IPv6 addresses and Node prefers IPv6, which would come from a different, non-whitelisted address. Upstox requests always go over IPv4, so whitelist this machine's public **IPv4** address. Upstox reports an IP block as HTTP 401 with `UDAPI1221`; the app shows it as an IP problem, not a bad token.
+- The token stays in `.env`. It is never returned by the API or logged; only its expiry date (read from the token) is shown.
+
 ## Financial rules
 
 - **Profit/Loss** = Current value − Invested, only when both are present.
@@ -54,6 +69,7 @@ cd backend && npx tsx scripts/probe.ts networth_holdings asset_type=MF
 - **Switching goals on/off:** each goal has an on/off switch. A goal switched off is *Paused*: it stays on the Goals page with its saved amount, but it leaves the Dashboard, has no pace or monthly target, and is skipped in overlap warnings.
 - **Closing goals:** an *Achieved* goal can be closed. That freezes its final amount, takes it off the Dashboard and moves it to "Closed goals", where it can be reopened.
 - **Day change** comes from INDmoney's `one_day_change` (INR) per holding. The summary sums it over the holdings that report it and gives the % against yesterday's value of those holdings (today's value − change). Asset-type total rows have no day change.
+- **Absolute return** is P/L ÷ invested since purchase, not per year (INDmoney sends no buy dates). The summary also reports `financial` totals that leave out real estate and vehicles; the dashboard leads with that figure because a single property can dominate the all-assets return.
 - **Net worth** is shown only when INDmoney reports it in `networth_snapshot`. It is never calculated from investments alone.
 - **Performance chart:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, labelled as such. It appears after two or more syncs.
 
@@ -109,6 +125,8 @@ Then start [paisatrack-frontend](https://github.com/harshithharsh/paisatrack-fro
 | POST | `/api/connections/indmoney/authorize` | Start OAuth; returns the INDmoney sign-in URL |
 | GET | `/api/connections/indmoney/callback` | OAuth redirect target |
 | POST | `/api/connections/indmoney/disconnect` | Delete the stored tokens |
+| GET | `/api/connections/upstox` | Upstox status, token expiry, last fetch result |
+| POST | `/api/connections/upstox/test` | Read Upstox holdings once to check the token and IP |
 | POST | `/api/sync/refresh` | Run a sync (409 if one is already running) |
 
 When there is no data yet, responses have `available: false` and a `reason`.
@@ -127,7 +145,7 @@ When there is no data yet, responses have `available: false` and a `reason`.
 npm test
 ```
 
-Vitest, 64 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
+Vitest, 72 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
 
 ## Layout
 
