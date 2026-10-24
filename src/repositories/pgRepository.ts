@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import type { DataSource, Holding } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
+import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -36,6 +37,19 @@ function toGoal(r: Record<string, unknown>): Goal {
     closedAt: iso(r.closed_at),
     closedAmount: num(r.closed_amount),
     enabled: r.enabled as boolean,
+    createdAt: iso(r.created_at)!,
+    updatedAt: iso(r.updated_at)!,
+  };
+}
+
+function toManual(r: Record<string, unknown>): ManualInvestment {
+  return {
+    id: r.id as number,
+    name: r.name as string,
+    assetType: r.asset_type as string,
+    quantity: num(r.quantity),
+    investedAmount: num(r.invested_amount),
+    currentValue: Number(r.current_value),
     createdAt: iso(r.created_at)!,
     updatedAt: iso(r.updated_at)!,
   };
@@ -230,5 +244,33 @@ export class PgRepository implements Repository {
       [id, enabled],
     );
     return rows[0] ? toGoal(rows[0]) : null;
+  }
+
+  async listManualInvestments() {
+    const { rows } = await this.pool.query('SELECT * FROM manual_investments ORDER BY current_value DESC, id');
+    return rows.map(toManual);
+  }
+
+  async createManualInvestment(m: ManualInvestmentInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue],
+    );
+    return toManual(rows[0]);
+  }
+
+  async updateManualInvestment(id: number, m: ManualInvestmentInput) {
+    const { rows } = await this.pool.query(
+      `UPDATE manual_investments SET name = $2, asset_type = $3, quantity = $4, invested_amount = $5,
+         current_value = $6, updated_at = now() WHERE id = $1 RETURNING *`,
+      [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue],
+    );
+    return rows[0] ? toManual(rows[0]) : null;
+  }
+
+  async deleteManualInvestment(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM manual_investments WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
   }
 }

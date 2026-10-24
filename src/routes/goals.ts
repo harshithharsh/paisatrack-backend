@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { amountCounting, computeGoalProgress, overlaps, type Goal } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
 import type { Repository } from '../repositories/types.js';
+import { portfolioView } from '../services/portfolioView.js';
 
 const isoDate = z
   .string()
@@ -54,11 +55,16 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     return Number.isInteger(id) && id > 0 ? id : null;
   };
 
-  const holdingsNow = async () => (await repo.latestSnapshot(dataSource))?.holdings ?? null;
+  // Goals see the same holdings as the rest of the app: INDmoney plus manual investments.
+  const holdingsNow = async () => {
+    const view = await portfolioView(repo, dataSource);
+    return view.available ? view.holdings : null;
+  };
 
   r.get('/', wrap(async (_req, res) => {
-    const [stored, snap] = await Promise.all([repo.listGoals(), repo.latestSnapshot(dataSource)]);
-    const holdings = snap?.holdings ?? null;
+    const [stored, view] = await Promise.all([repo.listGoals(), portfolioView(repo, dataSource)]);
+    const snap = view.snapshot;
+    const holdings = view.available ? view.holdings : null;
     // Goals saved before any sync (or before baselines existed) get their baseline on first sight of data.
     const goals: Goal[] = [];
     for (const g of stored) {
@@ -72,7 +78,7 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
       goals: goals.map((g) => computeGoalProgress(g, holdings, today())),
       overlappingAssetTypes: overlaps(goals.filter((g) => !g.closedAt && g.enabled), holdings),
-      availableAssetTypes: snap?.allocation.map((a) => ({ assetType: a.assetType, currentValue: a.currentValue })) ?? [],
+      availableAssetTypes: view.allocation.map((a) => ({ assetType: a.assetType, currentValue: a.currentValue })),
       availableHoldings:
         holdings
           ?.filter((h) => h.currency === 'INR' && h.currentValue !== null)

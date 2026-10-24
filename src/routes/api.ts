@@ -3,6 +3,7 @@ import { missingLiveConfig, type Config } from '../config.js';
 import { logger } from '../logger.js';
 import { AuthorizationRequiredError, NotConfiguredError, type PortfolioSource } from '../mcp/types.js';
 import type { Repository } from '../repositories/types.js';
+import { portfolioView } from '../services/portfolioView.js';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
 export interface ApiDeps {
@@ -25,35 +26,36 @@ export function apiRouter({ config, repo, source, sync }: ApiDeps): Router {
     res.status(db ? 200 : 503).json({ status: db ? 'ok' : 'degraded', database: db ? 'up' : 'down', mode: config.INDMONEY_MODE });
   }));
 
+  // Summary, holdings and allocation merge the latest INDmoney sync with manual investments.
   r.get('/dashboard/summary', wrap(async (_req, res) => {
-    const snap = await repo.latestSnapshot(source.dataSource);
-    if (!snap) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource });
-    const run = (await repo.lastSuccessfulSync(source.dataSource))!;
+    const view = await portfolioView(repo, source.dataSource);
+    if (!view.available) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource });
+    const run = await repo.lastSuccessfulSync(source.dataSource);
     res.json({
       available: true,
-      dataSource: snap.dataSource,
-      asOf: snap.capturedAt,
-      summary: snap.summary,
+      dataSource: source.dataSource,
+      asOf: view.snapshot?.capturedAt ?? null,
+      summary: view.summary,
       notes: run?.warnings ?? [],
     });
   }));
 
   r.get('/portfolio/holdings', wrap(async (_req, res) => {
-    const snap = await repo.latestSnapshot(source.dataSource);
-    if (!snap) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, holdings: [] });
-    res.json({ available: true, dataSource: snap.dataSource, asOf: snap.capturedAt, holdings: snap.holdings });
+    const view = await portfolioView(repo, source.dataSource);
+    if (!view.available) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, holdings: [] });
+    res.json({ available: true, dataSource: source.dataSource, asOf: view.snapshot?.capturedAt ?? null, holdings: view.holdings });
   }));
 
   r.get('/portfolio/allocation', wrap(async (_req, res) => {
-    const snap = await repo.latestSnapshot(source.dataSource);
-    if (!snap) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, allocation: [] });
+    const view = await portfolioView(repo, source.dataSource);
+    if (!view.available) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, allocation: [] });
     res.json({
-      available: snap.allocation.length > 0,
-      reason: snap.allocation.length ? undefined : 'No holdings with an INR current value to allocate.',
-      dataSource: snap.dataSource,
-      asOf: snap.capturedAt,
+      available: view.allocation.length > 0,
+      reason: view.allocation.length ? undefined : 'No holdings with an INR current value to allocate.',
+      dataSource: source.dataSource,
+      asOf: view.snapshot?.capturedAt ?? null,
       basis: 'Share of total current value across INR holdings that report a current value.',
-      allocation: snap.allocation,
+      allocation: view.allocation,
     });
   }));
 

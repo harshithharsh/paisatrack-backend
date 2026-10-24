@@ -1,4 +1,5 @@
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
+import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { AllocationSlice, DataSource, Holding, LiabilitiesReport, NormalizationReport, PortfolioSummary } from '../domain/types.js';
 
 export interface ToolInfo {
@@ -68,4 +69,9 @@ export interface Repository {
   /** closedAmount null reopens the goal. */
   setGoalClosed(id: number, closed: { closedAmount: number } | null): Promise<Goal | null>;
   setGoalEnabled(id: number, enabled: boolean): Promise<Goal | null>;
+
+  listManualInvestments(): Promise<ManualInvestment[]>;
+  createManualInvestment(input: ManualInvestmentInput): Promise<ManualInvestment>;
+  updateManualInvestment(id: number, input: ManualInvestmentInput): Promise<ManualInvestment | null>;
+  deleteManualInvestment(id: number): Promise<boolean>;
 }

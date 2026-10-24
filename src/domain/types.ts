@@ -16,6 +16,8 @@ export interface Holding {
   profitLoss: number | null;
   /** Profit/Loss ÷ Invested × 100, only when Invested > 0. */
   returnPct: number | null;
+  /** 'manual' for investments the user added by hand; absent means it came from INDmoney. */
+  source?: 'indmoney' | 'manual';
 }
 
 export interface PortfolioSummary {
@@ -35,6 +37,8 @@ export interface PortfolioSummary {
   };
   /** Only when INDmoney itself reports it; never computed from investments alone. */
   netWorth: { value: number; source: 'reported_by_indmoney' } | null;
+  /** Hand-entered investments included in the totals above (not in INDmoney's net worth). */
+  manual?: { count: number; currentValue: number };
   liabilities: { value: number; source: 'reported_by_indmoney' } | null;
 }
 

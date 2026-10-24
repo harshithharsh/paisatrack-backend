@@ -7,6 +7,7 @@ import type { PortfolioSource } from './mcp/types.js';
 import type { Repository } from './repositories/types.js';
 import { apiRouter, errorHandler } from './routes/api.js';
 import { goalsRouter } from './routes/goals.js';
+import { manualInvestmentsRouter } from './routes/manualInvestments.js';
 import { SyncService } from './services/syncService.js';
 
 export function createSource(config: Config, repo: Repository): PortfolioSource {
@@ -28,7 +29,8 @@ export function createApp(
   app.use(cors({ origin: config.FRONTEND_URL }));
   app.use(express.json({ limit: '100kb' }));
   // INDmoney access is read-only: there are no trade, order or transfer routes.
-  // The only writes are to this app's own goals table.
+  // The only writes are to this app's own tables (goals, manual investments).
+  app.use('/api/investments/manual', manualInvestmentsRouter(repo));
   app.use('/api/goals', goalsRouter({ repo, dataSource: source.dataSource, today: options.today }));
   app.use('/api', apiRouter({ config, repo, source, sync }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));

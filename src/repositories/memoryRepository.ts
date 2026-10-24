@@ -1,5 +1,6 @@
 import type { DataSource } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
+import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
 
 /** In-memory Repository used by the unit tests. */
@@ -9,6 +10,8 @@ export class MemoryRepository implements Repository {
   snapshots: Snapshot[] = [];
   raw: { syncRunId: number; toolName: string; args: unknown; payload: unknown }[] = [];
   goals: Goal[] = [];
+  manual: ManualInvestment[] = [];
+  private nextManualId = 1;
   private nextGoalId = 1;
 
   async ping() {
@@ -93,5 +96,25 @@ export class MemoryRepository implements Repository {
     if (!goal) return null;
     Object.assign(goal, { enabled, updatedAt: new Date().toISOString() });
     return goal;
+  }
+  async listManualInvestments() {
+    return [...this.manual].sort((a, b) => b.currentValue - a.currentValue || a.id - b.id);
+  }
+  async createManualInvestment(input: ManualInvestmentInput) {
+    const now = new Date().toISOString();
+    const m = { ...input, id: this.nextManualId++, createdAt: now, updatedAt: now };
+    this.manual.push(m);
+    return m;
+  }
+  async updateManualInvestment(id: number, input: ManualInvestmentInput) {
+    const m = this.manual.find((x) => x.id === id);
+    if (!m) return null;
+    Object.assign(m, input, { updatedAt: new Date().toISOString() });
+    return m;
+  }
+  async deleteManualInvestment(id: number) {
+    const before = this.manual.length;
+    this.manual = this.manual.filter((x) => x.id !== id);
+    return this.manual.length < before;
   }
 }
