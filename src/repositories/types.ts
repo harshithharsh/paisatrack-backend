@@ -1,5 +1,6 @@
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
+import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { AllocationSlice, DataSource, Holding, LiabilitiesReport, NormalizationReport, PortfolioSummary } from '../domain/types.js';
 
 export interface ToolInfo {
@@ -74,4 +75,9 @@ export interface Repository {
   createManualInvestment(input: ManualInvestmentInput): Promise<ManualInvestment>;
   updateManualInvestment(id: number, input: ManualInvestmentInput): Promise<ManualInvestment | null>;
   deleteManualInvestment(id: number): Promise<boolean>;
+
+  listManualLiabilities(): Promise<ManualLiability[]>;
+  createManualLiability(input: ManualLiabilityInput): Promise<ManualLiability>;
+  updateManualLiability(id: number, input: ManualLiabilityInput): Promise<ManualLiability | null>;
+  deleteManualLiability(id: number): Promise<boolean>;
 }

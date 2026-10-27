@@ -4,6 +4,7 @@ import { logger } from '../logger.js';
 import { AuthorizationRequiredError, NotConfiguredError, type PortfolioSource } from '../mcp/types.js';
 import type { Repository } from '../repositories/types.js';
 import { UpstoxError, type UpstoxClient } from '../upstox/client.js';
+import { manualToLiability } from '../domain/manualLiabilities.js';
 import { portfolioView } from '../services/portfolioView.js';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
@@ -61,24 +62,38 @@ export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Rout
     });
   }));
 
+  // INDmoney's reported liabilities plus debts the user added by hand.
   r.get('/portfolio/liabilities', wrap(async (_req, res) => {
-    const snap = await repo.latestSnapshot(source.dataSource);
-    if (!snap) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, items: [] });
-    if (!snap.liabilities) {
+    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
+    const reported = snap?.liabilities ?? null;
+    const manual = manualRows.map(manualToLiability);
+    if (!reported && manual.length === 0) {
       return res.json({
         available: false,
-        reason: 'INDmoney did not return liabilities in the last sync. Press Refresh Data to load them.',
-        dataSource: snap.dataSource,
-        asOf: snap.capturedAt,
+        reason: snap ? 'INDmoney did not return liabilities in the last sync. Press Refresh Data, or add your own.' : NO_DATA_REASON,
+        dataSource: source.dataSource,
+        asOf: snap?.capturedAt ?? null,
         items: [],
       });
     }
+    const add = (a: number | null | undefined, b: number) => (a == null ? (b ? b : null) : Math.round((a + b) * 100) / 100);
+    const sumKind = (k: string) => manual.filter((m) => m.kind === k).reduce((x, m) => x + (m.amount ?? 0), 0);
+    const manualTotal = Math.round(manual.reduce((x, m) => x + (m.amount ?? 0), 0) * 100) / 100;
     res.json({
       available: true,
-      dataSource: snap.dataSource,
-      asOf: snap.capturedAt,
+      dataSource: source.dataSource,
+      asOf: snap?.capturedAt ?? null,
       source: 'reported_by_indmoney',
-      ...snap.liabilities,
+      currency: 'INR',
+      // Totals combine both sources; reported* and manual* keep them apart.
+      total: add(reported?.total, manualTotal),
+      loansTotal: add(reported?.loansTotal, sumKind('loan')),
+      creditCardsTotal: add(reported?.creditCardsTotal, sumKind('credit_card')),
+      otherTotal: sumKind('other') || null,
+      reportedTotal: reported?.total ?? null,
+      reportedItemsTotal: reported?.itemsTotal ?? null,
+      manualTotal,
+      items: [...(reported?.items ?? []), ...manual],
     });
   }));
 

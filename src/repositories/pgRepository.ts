@@ -2,6 +2,7 @@ import type pg from 'pg';
 import type { DataSource, Holding } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
+import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -37,6 +38,21 @@ function toGoal(r: Record<string, unknown>): Goal {
     closedAt: iso(r.closed_at),
     closedAmount: num(r.closed_amount),
     enabled: r.enabled as boolean,
+    createdAt: iso(r.created_at)!,
+    updatedAt: iso(r.updated_at)!,
+  };
+}
+
+const LIABILITY_COLUMNS = `id, name, kind, lender, amount, to_char(due_date, 'YYYY-MM-DD') AS due_date, created_at, updated_at`;
+
+function toManualLiability(r: Record<string, unknown>): ManualLiability {
+  return {
+    id: r.id as number,
+    name: r.name as string,
+    kind: r.kind as ManualLiability['kind'],
+    lender: (r.lender as string) ?? null,
+    amount: Number(r.amount),
+    dueDate: (r.due_date as string) ?? null,
     createdAt: iso(r.created_at)!,
     updatedAt: iso(r.updated_at)!,
   };
@@ -273,6 +289,33 @@ export class PgRepository implements Repository {
 
   async deleteManualInvestment(id: number) {
     const { rowCount } = await this.pool.query('DELETE FROM manual_investments WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async listManualLiabilities() {
+    const { rows } = await this.pool.query(`SELECT ${LIABILITY_COLUMNS} FROM manual_liabilities ORDER BY amount DESC, id`);
+    return rows.map(toManualLiability);
+  }
+
+  async createManualLiability(m: ManualLiabilityInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO manual_liabilities (name, kind, lender, amount, due_date) VALUES ($1, $2, $3, $4, $5) RETURNING ${LIABILITY_COLUMNS}`,
+      [m.name, m.kind, m.lender, m.amount, m.dueDate],
+    );
+    return toManualLiability(rows[0]);
+  }
+
+  async updateManualLiability(id: number, m: ManualLiabilityInput) {
+    const { rows } = await this.pool.query(
+      `UPDATE manual_liabilities SET name = $2, kind = $3, lender = $4, amount = $5, due_date = $6, updated_at = now()
+       WHERE id = $1 RETURNING ${LIABILITY_COLUMNS}`,
+      [id, m.name, m.kind, m.lender, m.amount, m.dueDate],
+    );
+    return rows[0] ? toManualLiability(rows[0]) : null;
+  }
+
+  async deleteManualLiability(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM manual_liabilities WHERE id = $1', [id]);
     return (rowCount ?? 0) > 0;
   }
 }

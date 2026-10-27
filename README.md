@@ -70,6 +70,7 @@ INDmoney gets no purchase cost for stocks held at Upstox. With an Upstox **analy
 - **Closing goals:** an *Achieved* goal can be closed. That freezes its final amount, takes it off the Dashboard and moves it to "Closed goals", where it can be reopened.
 - **Day change** comes from INDmoney's `one_day_change` (INR) per holding. The summary sums it over the holdings that report it and gives the % against yesterday's value of those holdings (today's value − change). Asset-type total rows have no day change.
 - **Absolute return** is P/L ÷ invested since purchase, not per year (INDmoney sends no buy dates). The summary also reports `financial` totals that leave out real estate and vehicles; the dashboard leads with that figure because a single property can dominate the all-assets return.
+- **Manual liabilities** (Liabilities page → *Add liability*): loans, card dues or other debts INDmoney doesn't track. They're added to the Liabilities totals, the Loans / Credit cards tables (marked *Manual*) and the Dashboard liabilities figure. INDmoney's reported figures are left as they are.
 - **Net worth** is shown only when INDmoney reports it in `networth_snapshot`. It is never calculated from investments alone.
 - **Performance chart:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, labelled as such. It appears after two or more syncs.
 
@@ -113,6 +114,8 @@ Then start [paisatrack-frontend](https://github.com/harshithharsh/paisatrack-fro
 | GET | `/api/portfolio/performance` | Local sync history (`available: false` until 2 syncs) |
 | GET/POST | `/api/investments/manual` | List or add a manual investment `{ name, assetType, currentValue, investedAmount?, quantity? }` |
 | PUT/DELETE | `/api/investments/manual/:id` | Update or delete a manual investment |
+| GET/POST | `/api/liabilities/manual` | List or add a manual liability `{ name, kind: loan\|credit_card\|other, lender?, amount, dueDate? }` |
+| PUT/DELETE | `/api/liabilities/manual/:id` | Update or delete a manual liability |
 | GET | `/api/goals` | Your goals with progress from the latest sync, plus available asset types |
 | POST | `/api/goals` | Create a goal `{ name, targetAmount, targetDate, assetTypes, holdings: [{ key, name, assetType }] }` |
 | PUT | `/api/goals/:id` | Update a goal |
@@ -145,7 +148,7 @@ When there is no data yet, responses have `available: false` and a `reason`.
 npm test
 ```
 
-Vitest, 72 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
+Vitest, 76 tests: calculations, zero-denominator and missing-value handling, normalisation (duplicates, lots, currency), encryption, log redaction, and the REST API with an in-memory repository. They also run the real MCP client against a local MCP test server that mimics INDmoney's contract (not INDmoney itself), covering per-asset-type calls, string-wrapped JSON, rate-limit retry, the read-only allowlist and 401 handling.
 
 ## Layout
 

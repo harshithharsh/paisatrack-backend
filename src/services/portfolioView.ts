@@ -19,13 +19,21 @@ export interface PortfolioView {
  * liabilities stay exactly as INDmoney reported them.
  */
 export async function portfolioView(repo: Repository, dataSource: DataSource): Promise<PortfolioView> {
-  const [snapshot, manual] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualInvestments()]);
+  const [snapshot, manual, manualDebts] = await Promise.all([
+    repo.latestSnapshot(dataSource),
+    repo.listManualInvestments(),
+    repo.listManualLiabilities(),
+  ]);
   const manualHoldings = manual.map(manualToHolding);
   const holdings = [...(snapshot?.holdings ?? []), ...manualHoldings];
   const summary = computeSummary(holdings, {
     netWorth: snapshot?.summary.netWorth?.value ?? null,
     liabilities: snapshot?.summary.liabilities?.value ?? null,
   });
+  if (manualDebts.length) {
+    const total = Math.round(manualDebts.reduce((a, d) => a + d.amount, 0) * 100) / 100;
+    summary.manualLiabilities = { count: manualDebts.length, total };
+  }
   if (manualHoldings.length) {
     summary.manual = {
       count: manualHoldings.length,

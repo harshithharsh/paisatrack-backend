@@ -57,6 +57,8 @@ export interface PortfolioSummary {
   /** dayChange ÷ (yesterday's value of those holdings) × 100. */
   dayChangePct?: number | null;
   dayChangeCoverage?: number;
+  /** Hand-entered debts; added to the liabilities figure, not to INDmoney's reported net worth. */
+  manualLiabilities?: { count: number; total: number };
   /** Hand-entered investments included in the totals above (not in INDmoney's net worth). */
   manual?: { count: number; currentValue: number };
   liabilities: { value: number; source: 'reported_by_indmoney' } | null;
@@ -64,13 +66,16 @@ export interface PortfolioSummary {
 
 export interface Liability {
   id: string;
-  kind: 'loan' | 'credit_card';
+  kind: 'loan' | 'credit_card' | 'other';
   name: string;
   /** Loan type or card variant, when INDmoney provides it. */
   detail: string | null;
   amount: number | null;
   /** Credit cards only (YYYY-MM-DD). */
   dueDate: string | null;
+  /** 'manual' for debts the user added; absent means INDmoney reported it. */
+  source?: 'manual';
+  manualId?: number;
 }
 
 /** Liabilities exactly as INDmoney reports them in networth_snapshot; never estimated. */

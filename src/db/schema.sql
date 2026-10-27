@@ -104,3 +104,15 @@ ALTER TABLE holdings ADD COLUMN IF NOT EXISTS day_change NUMERIC;
 
 -- Where a holding came from ('indmoney' or 'upstox'); NULL for older rows (= INDmoney).
 ALTER TABLE holdings ADD COLUMN IF NOT EXISTS source TEXT;
+
+-- Loans, card dues and other debts the user adds by hand (not tracked by INDmoney).
+CREATE TABLE IF NOT EXISTS manual_liabilities (
+  id          SERIAL PRIMARY KEY,
+  name        TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+  kind        TEXT NOT NULL CHECK (kind IN ('loan', 'credit_card', 'other')),
+  lender      TEXT CHECK (lender IS NULL OR length(lender) <= 120),
+  amount      NUMERIC NOT NULL CHECK (amount >= 0),
+  due_date    DATE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

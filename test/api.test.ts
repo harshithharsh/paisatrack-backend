@@ -55,7 +55,7 @@ describe('REST API', () => {
     expect((await request(app).get('/api/portfolio/liabilities')).body.available).toBe(false);
     await request(app).post('/api/sync/refresh');
     const res = await request(app).get('/api/portfolio/liabilities');
-    expect(res.body).toMatchObject({ available: true, dataSource: 'mock', source: 'reported_by_indmoney', total: 412500, itemsTotal: 412500 });
+    expect(res.body).toMatchObject({ available: true, dataSource: 'mock', source: 'reported_by_indmoney', total: 412500, reportedItemsTotal: 412500, manualTotal: 0 });
     expect(res.body.items).toHaveLength(2);
     const summary = await request(app).get('/api/dashboard/summary');
     expect(summary.body.summary.liabilities).toEqual({ value: 412500, source: 'reported_by_indmoney' });

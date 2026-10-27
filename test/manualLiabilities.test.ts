@@ -1,0 +1,75 @@
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { MockSource } from '../src/mcp/mockSource.js';
+import { MemoryRepository } from '../src/repositories/memoryRepository.js';
+import { UpstoxClient } from '../src/upstox/client.js';
+
+const setup = () => {
+  const repo = new MemoryRepository();
+  const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource(), { upstox: new UpstoxClient(undefined) });
+  return { app, repo };
+};
+const car = { name: 'Car loan', kind: 'loan', lender: 'SBI', amount: 320000, dueDate: null };
+
+describe('manual liabilities', () => {
+  it('creates, updates and deletes', async () => {
+    const { app } = setup();
+    const c = await request(app).post('/api/liabilities/manual').send(car);
+    expect(c.status).toBe(201);
+    expect(c.body).toMatchObject({ ...car, id: 1 });
+    const u = await request(app).put('/api/liabilities/manual/1').send({ ...car, amount: 300000, dueDate: '2026-11-05' });
+    expect(u.body).toMatchObject({ amount: 300000, dueDate: '2026-11-05' });
+    expect((await request(app).get('/api/liabilities/manual')).body.liabilities).toHaveLength(1);
+    expect((await request(app).delete('/api/liabilities/manual/1')).status).toBe(204);
+    expect((await request(app).delete('/api/liabilities/manual/1')).status).toBe(404);
+  });
+
+  it('rejects invalid input', async () => {
+    const { app } = setup();
+    for (const [b, msg] of [
+      [{ ...car, name: ' ' }, /Name is required/],
+      [{ ...car, kind: 'mortgage' }, /loan, credit card or other/],
+      [{ ...car, amount: -1 }, /cannot be negative/],
+      [{ ...car, dueDate: '2026-02-30' }, /real date/],
+    ] as const) {
+      const r = await request(app).post('/api/liabilities/manual').send(b);
+      expect(r.status).toBe(400);
+      expect(r.body.error.message).toMatch(msg);
+    }
+  });
+
+  it('adds manual debts to the INDmoney totals on the Liabilities page and the dashboard', async () => {
+    const { app } = setup();
+    await request(app).post('/api/sync/refresh');
+    // Mock INDmoney: total 4,12,500 = loans 3,80,000 + cards 32,500
+    await request(app).post('/api/liabilities/manual').send(car);
+    await request(app).post('/api/liabilities/manual').send({ name: 'Amazon Pay card', kind: 'credit_card', lender: null, amount: 10000, dueDate: '2026-11-10' });
+    await request(app).post('/api/liabilities/manual').send({ name: 'Borrowed from friend', kind: 'other', lender: null, amount: 5000, dueDate: null });
+
+    const l = (await request(app).get('/api/portfolio/liabilities')).body;
+    expect(l).toMatchObject({
+      available: true,
+      total: 412500 + 335000,
+      loansTotal: 380000 + 320000,
+      creditCardsTotal: 32500 + 10000,
+      otherTotal: 5000,
+      reportedTotal: 412500,
+      reportedItemsTotal: 412500,
+      manualTotal: 335000,
+    });
+    expect(l.items.filter((i: { source?: string }) => i.source === 'manual')).toHaveLength(3);
+
+    const s = (await request(app).get('/api/dashboard/summary')).body.summary;
+    expect(s.liabilities).toEqual({ value: 412500, source: 'reported_by_indmoney' });
+    expect(s.manualLiabilities).toEqual({ count: 3, total: 335000 });
+  });
+
+  it('shows manual liabilities even before any INDmoney sync', async () => {
+    const { app } = setup();
+    await request(app).post('/api/liabilities/manual').send(car);
+    const l = (await request(app).get('/api/portfolio/liabilities')).body;
+    expect(l).toMatchObject({ available: true, total: 320000, loansTotal: 320000, reportedTotal: null, manualTotal: 320000 });
+  });
+});
