@@ -90,39 +90,65 @@ class SourceWithUpstoxRows extends MockSource {
 const app = (upstox: UpstoxClient) =>
   createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), new MemoryRepository(), new SourceWithUpstoxRows(), { upstox }).app;
 
-describe('sync with Upstox', () => {
-  it('replaces INDmoney Upstox rows with Upstox data that has real cost', async () => {
-    const a = app(new UpstoxClient(TOKEN, undefined, okFetch() as unknown as typeof fetch));
-    const r = await request(a).post('/api/sync/refresh');
-    expect(r.body.sync.warnings).toContain('Upstox: 2 holding(s) loaded with average cost, replacing 1 INDmoney row(s).');
-    const holdings = (await request(a).get('/api/portfolio/holdings')).body.holdings;
-    const upstoxRows = holdings.filter((h: { broker: string }) => h.broker === 'Upstox');
-    expect(upstoxRows.map((h: { source: string }) => h.source)).toEqual(['upstox', 'upstox']);
-    expect(holdings.some((h: { assetName: string }) => h.assetName === 'Indian Railway Finance Corporation Ltd')).toBe(false);
-    expect(holdings.find((h: { symbol: string }) => h.symbol === 'IRFC')).toMatchObject({ investedAmount: 3374, profitLoss: -1289.4 });
-    expect(holdings.some((h: { assetName: string }) => h.assetName === 'Own Stock')).toBe(true);
+describe('nameScore', () => {
+  it('matches Upstox short names to INDmoney full names', async () => {
+    const { nameScore } = await import('../src/upstox/normalize.js');
+    expect(nameScore('INDIAN RAILWAY FIN CORP L', 'Indian Railway Finance Corporation Ltd')).toBe(4);
+    expect(nameScore('GAIL (INDIA) LTD', 'GAIL (India) Ltd')).toBe(2);
+    expect(nameScore('UNION BANK OF INDIA', 'Union Bank of India')).toBe(4);
+    expect(nameScore('INDIAN OIL CORP LTD', 'Indian Railway Finance Corporation Ltd')).toBe(1);
+  });
+});
 
+describe('Upstox one-time sync', () => {
+  it('stores Upstox holdings once; later syncs take cost from the copy without calling Upstox', async () => {
+    const f = okFetch();
+    const repo = new MemoryRepository();
+    const a = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new SourceWithUpstoxRows(), {
+      upstox: new UpstoxClient(TOKEN, undefined, f as unknown as typeof fetch),
+    }).app;
+
+    // Before: a refresh doesn't touch Upstox, and the Upstox row has no cost.
+    await request(a).post('/api/sync/refresh');
+    expect(f).not.toHaveBeenCalled();
+    expect((await request(a).get('/api/connections/upstox')).body).toMatchObject({ status: 'configured', snapshot: null });
+
+    const once = await request(a).post('/api/connections/upstox/sync-once');
+    expect(once.body).toMatchObject({ ok: true, holdings: 3, refreshed: true });
+    expect(f).toHaveBeenCalledTimes(1);
+    expect((await repo.latestUpstoxSnapshot())!.rows).toHaveLength(3);
+
+    // INDmoney's row keeps its name and today's value, and gets the cost from Upstox (120.5 × 28).
+    const holdings = (await request(a).get('/api/portfolio/holdings')).body.holdings;
+    expect(holdings.find((h: { assetName: string }) => h.assetName === 'Indian Railway Finance Corporation Ltd'))
+      .toMatchObject({ broker: 'Upstox', investedAmount: 3374, currentValue: 2084.6, profitLoss: -1289.4, symbol: 'IRFC' });
+    // RELIANCE is only in Upstox: added from the copy (no cost known there, so no P&L), without a stale day change.
+    expect(holdings.filter((h: { broker: string }) => h.broker === 'Upstox')).toHaveLength(2);
+    expect(holdings.find((h: { symbol: string }) => h.symbol === 'RELIANCE')).toMatchObject({ source: 'upstox', currentValue: 2800, investedAmount: null, dayChange: null });
+
+    // Later refreshes reuse the copy: still one call to Upstox in total.
+    const r = await request(a).post('/api/sync/refresh');
+    expect(r.body.sync.warnings.some((w: string) => /^Upstox: from the copy synced .*cost applied to 1 holding\(s\) and 1 holding\(s\) INDmoney doesn't report added/.test(w))).toBe(true);
+    expect(f).toHaveBeenCalledTimes(1);
     const status = (await request(a).get('/api/connections/upstox')).body;
-    expect(status).toMatchObject({ configured: true, status: 'connected', lastSync: { status: 'ok', holdings: 2, replaced: 1 } });
+    expect(status).toMatchObject({ status: 'synced', snapshot: { holdings: 3 }, lastSync: { status: 'ok', replaced: 1, added: 1 } });
     expect(JSON.stringify(status)).not.toContain(TOKEN);
   });
 
-  it('keeps the INDmoney rows and says why when Upstox refuses the request', async () => {
-    const a = app(new UpstoxClient(TOKEN, undefined, okFetch(null, 403) as unknown as typeof fetch));
-    const r = await request(a).post('/api/sync/refresh');
-    expect(r.body.ok).toBe(true);
-    expect(r.body.sync.warnings.some((w: string) => /^Upstox: .*static IP.*shown instead/.test(w))).toBe(true);
-    const holdings = (await request(a).get('/api/portfolio/holdings')).body.holdings;
-    expect(holdings.some((h: { assetName: string }) => h.assetName === 'Indian Railway Finance Corporation Ltd')).toBe(true);
-    expect((await request(a).get('/api/connections/upstox')).body).toMatchObject({ status: 'error', lastSync: { status: 'error' } });
-    const test = await request(a).post('/api/connections/upstox/test');
-    expect(test.status).toBe(403);
-    expect(test.body.error.code).toBe('forbidden');
+  it('says why when Upstox refuses the one-time sync, and stores nothing', async () => {
+    const repo = new MemoryRepository();
+    const a = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new SourceWithUpstoxRows(), {
+      upstox: new UpstoxClient(TOKEN, undefined, okFetch(null, 403) as unknown as typeof fetch),
+    }).app;
+    const once = await request(a).post('/api/connections/upstox/sync-once');
+    expect(once.status).toBe(403);
+    expect(once.body.error.code).toBe('forbidden');
+    expect(await repo.latestUpstoxSnapshot()).toBeNull();
   });
 
   it('reports not configured without a token', async () => {
     const a = app(new UpstoxClient(undefined));
     expect((await request(a).get('/api/connections/upstox')).body).toMatchObject({ configured: false, status: 'not_configured', tokenExpiresAt: null });
-    expect((await request(a).post('/api/connections/upstox/test')).status).toBe(400);
+    expect((await request(a).post('/api/connections/upstox/sync-once')).status).toBe(400);
   });
 });

@@ -9,8 +9,48 @@ export interface GoalHolding {
   assetType: string;
 }
 
+/** A loan or card linked to a pay-off goal. The name is kept so it still reads well once the debt is gone. */
+export interface GoalLiability {
+  /** `indmoney:<kind>:<name>` for INDmoney loans and cards, `manual:<id>` for debts added in this app. */
+  key: string;
+  name: string;
+  kind: 'loan' | 'credit_card' | 'other';
+}
+
+/** A debt as it stands now, from the latest INDmoney sync or the manual liabilities. */
+export interface Debt extends GoalLiability {
+  source: 'indmoney' | 'manual';
+  /** Outstanding amount; null when INDmoney did not report it. */
+  amount: number | null;
+}
+
+/** The Budget lines a pay-off goal is linked to, and how they compare with what the goal needs. */
+export interface GoalBudgetLink {
+  lines: { id: number; name: string; planned: number; paidThisMonth: number }[];
+  /** Planned per month across the linked lines. */
+  planned: number;
+  /** Recorded this month on the linked lines (Budget transactions). */
+  paidThisMonth: number;
+}
+
+/**
+ * 'save' builds up assets to a target; 'payoff' clears linked debts; 'receive' collects money owed to you
+ * (e.g. someone repaying you), counted from the Budget income lines it is linked to.
+ */
+export type GoalKind = 'save' | 'payoff' | 'receive';
+
+/** One month of a 'receive' goal: what was due, and what came in (null for months that haven't come yet). */
+export interface GoalScheduleMonth {
+  /** YYYY-MM */
+  month: string;
+  planned: number;
+  received: number | null;
+}
+
 export interface GoalInput {
   name: string;
+  kind: GoalKind;
+  /** For a pay-off goal, the outstanding when the goal started (set by the server). */
   targetAmount: number;
   /** YYYY-MM-DD */
   targetDate: string;
@@ -18,6 +58,10 @@ export interface GoalInput {
   assetTypes: string[];
   /** Individual holdings that count, in addition to the asset types. */
   holdings: GoalHolding[];
+  /** Pay-off goals: the debts to clear. */
+  liabilities: GoalLiability[];
+  /** Pay-off goals: Budget lines (usually under Debt Repayment) that pay these debts each month. Receive goals: the income lines the money arrives on. */
+  budgetItemIds: number[];
 }
 
 /** Where the goal started: the amount that already counted, and when. Drives "on track". */
@@ -41,8 +85,17 @@ export interface Goal extends GoalInput, GoalBaseline {
 export type GoalStatus = 'achieved' | 'on_track' | 'behind' | 'past_target_date' | 'no_data' | 'closed' | 'paused';
 
 export interface GoalProgress extends Goal {
-  /** Current value of INR holdings in the goal's asset types; null when nothing is synced. */
+  /**
+   * Saving goals: current value of what the goal counts. Pay-off goals: how much has been paid off
+   * since the goal started. null when nothing is synced.
+   */
   currentAmount: number | null;
+  /** Pay-off goals: what is still owed on the linked debts (can exceed the target if more was borrowed). */
+  outstandingAmount: number | null;
+  /** Linked debts that no longer appear (deleted, or dropped by INDmoney); counted as cleared. */
+  missingLiabilities: string[];
+  /** Pay-off goals linked to Budget lines: what the budget plans each month, and what was recorded this month. */
+  budget: GoalBudgetLink | null;
   progressPct: number | null;
   remainingAmount: number | null;
   monthsLeft: number | null;
@@ -53,6 +106,8 @@ export interface GoalProgress extends Goal {
   missingAssetTypes: string[];
   /** Tagged holdings the latest sync no longer contains (counted as ₹0). */
   missingHoldings: string[];
+  /** Receive goals: every month from the start to the target date. */
+  schedule?: GoalScheduleMonth[];
   /** Where a straight-line path from the start amount to the target says you should be today. */
   expectedAmount: number | null;
   expectedPct: number | null;
@@ -71,34 +126,65 @@ function daysBetween(fromIso: string, toIso: string): number {
   return Math.round((Date.parse(`${toIso}T00:00:00Z`) - Date.parse(`${fromIso}T00:00:00Z`)) / 86_400_000);
 }
 
-export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, todayIso: string): GoalProgress {
-  const base = { ...goal, missingAssetTypes: [] as string[], missingHoldings: [] as string[] };
+/**
+ * Pay-off goals: what is still owed on the linked debts, and which of them have disappeared.
+ * A debt that is gone counts as cleared; null when none of the linked debts can be found.
+ */
+export function outstandingOn(goal: Pick<GoalInput, 'liabilities'>, debts: Debt[]) {
+  const linked = goal.liabilities.map((l) => ({ l, found: debts.filter((d) => d.key === l.key) }));
+  const missing = linked.filter((x) => x.found.length === 0).map((x) => x.l.name);
+  if (linked.length && missing.length === linked.length) return { outstanding: null, missing };
+  const outstanding = linked.flatMap((x) => x.found).reduce((a, d) => a + (d.amount ?? 0), 0);
+  return { outstanding: round(outstanding, 2), missing };
+}
+
+/**
+ * How far a goal has got. Saving goals count the current value of their assets; pay-off goals count
+ * how much of the starting debt has been paid off. Both then use the same pace: a straight line from
+ * where the goal started to the target on the target date.
+ */
+export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, todayIso: string, debts: Debt[] = [], received: number | null = null): GoalProgress {
+  const payoff = goal.kind === 'payoff';
+  const owed = payoff ? outstandingOn(goal, debts) : null;
+  // Pay-off: paid so far = starting debt − what is still owed (never below 0 if more was borrowed).
+  const reached = payoff
+    ? owed!.outstanding === null ? null : round(Math.max(goal.targetAmount - owed!.outstanding, 0), 2)
+    : goal.kind === 'receive' ? received : amountCounting(goal, holdings);
+  const remainingOf = (current: number) =>
+    payoff ? owed!.outstanding! : round(Math.max(goal.targetAmount - current, 0), 2);
+  const base = {
+    ...goal,
+    missingAssetTypes: [] as string[],
+    missingHoldings: [] as string[],
+    missingLiabilities: owed?.missing ?? [],
+    outstandingAmount: owed?.outstanding ?? null,
+    budget: null,
+  };
+
   if (goal.closedAt) {
     const final = goal.closedAmount ?? 0;
     return {
       ...base, currentAmount: final, progressPct: safePct(final, goal.targetAmount), remainingAmount: 0, monthsLeft: null,
       monthlyNeeded: null, status: 'closed', expectedAmount: null, expectedPct: null, shortfall: null,
+      outstandingAmount: payoff ? 0 : null,
     };
   }
   if (!goal.enabled) {
     // Paused goals still show how much counts, but no pace, status or monthly target.
-    const current = amountCounting(goal, holdings);
     return {
-      ...base, currentAmount: current, progressPct: current === null ? null : safePct(current, goal.targetAmount),
-      remainingAmount: current === null ? null : round(Math.max(goal.targetAmount - current, 0), 2), monthsLeft: null,
+      ...base, currentAmount: reached, progressPct: reached === null ? null : safePct(reached, goal.targetAmount),
+      remainingAmount: reached === null ? null : remainingOf(reached), monthsLeft: null,
       monthlyNeeded: null, status: 'paused', expectedAmount: null, expectedPct: null, shortfall: null,
     };
   }
-  if (!holdings) {
+  if (reached === null) {
     return {
       ...base, currentAmount: null, progressPct: null, remainingAmount: null, monthsLeft: null, monthlyNeeded: null,
       status: 'no_data', expectedAmount: null, expectedPct: null, shortfall: null,
     };
   }
-  const present = new Set(holdings.map((h) => h.assetType));
-  const presentKeys = new Set(holdings.map((h) => h.id));
-  const current = amountCounting(goal, holdings)!;
-  const remaining = round(Math.max(goal.targetAmount - current, 0), 2);
+  const current = reached;
+  const remaining = remainingOf(current);
   const days = daysBetween(todayIso, goal.targetDate);
   // Rounded down (minimum 1) so the monthly amount is never understated.
   const monthsLeft = days > 0 ? Math.max(1, wholeMonthsBetween(todayIso, goal.targetDate)) : 0;
@@ -112,17 +198,19 @@ export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, toda
   const tolerance = goal.targetAmount * 0.005;
 
   let status: GoalStatus;
-  if (current >= goal.targetAmount) status = 'achieved';
+  if (payoff ? remaining <= 0 : current >= goal.targetAmount) status = 'achieved';
   else if (days <= 0) status = 'past_target_date';
   else status = current + tolerance >= expected ? 'on_track' : 'behind';
 
+  const present = new Set((holdings ?? []).map((h) => h.assetType));
+  const presentKeys = new Set((holdings ?? []).map((h) => h.id));
   return {
     expectedAmount: expected,
     expectedPct: safePct(expected, goal.targetAmount),
     shortfall: status === 'behind' || status === 'past_target_date' ? round(Math.max(expected - current, 0), 2) : 0,
     ...base,
-    missingAssetTypes: goal.assetTypes.filter((t) => !present.has(t)),
-    missingHoldings: goal.holdings.filter((h) => !presentKeys.has(h.key)).map((h) => h.name),
+    missingAssetTypes: goal.kind !== 'save' || !holdings ? [] : goal.assetTypes.filter((t) => !present.has(t)),
+    missingHoldings: goal.kind !== 'save' || !holdings ? [] : goal.holdings.filter((h) => !presentKeys.has(h.key)).map((h) => h.name),
     currentAmount: current,
     progressPct: safePct(current, goal.targetAmount),
     remainingAmount: remaining,
@@ -141,7 +229,8 @@ export function counts(goal: Pick<GoalInput, 'assetTypes' | 'holdings'>, h: Hold
  * What more than one goal counts (its full value counts toward each): shared asset types by name,
  * plus individually tagged holdings that another goal also counts.
  */
-export function overlaps(goals: Goal[], holdings: Holding[] | null): string[] {
+export function overlaps(allGoals: Goal[], holdings: Holding[] | null): string[] {
+  const goals = allGoals.filter((g) => g.kind !== 'payoff');
   const out = new Set<string>();
   const typeCount = new Map<string, number>();
   for (const g of goals) for (const t of new Set(g.assetTypes)) typeCount.set(t, (typeCount.get(t) ?? 0) + 1);
@@ -164,4 +253,17 @@ export function amountCounting(goal: Pick<GoalInput, 'assetTypes' | 'holdings'>,
     holdings.filter((h) => counts(goal, h) && h.currency === 'INR' && h.currentValue !== null).reduce((a, h) => a + h.currentValue!, 0),
     2,
   );
+}
+
+/** Every debt a pay-off goal can link: INDmoney loans and cards from the latest sync, and manual ones. */
+export function availableDebts(
+  indmoney: { kind: Debt['kind']; name: string; amount: number | null; source?: 'manual' }[],
+  manual: { id: number; name: string; kind: Debt['kind']; amount: number }[],
+): Debt[] {
+  return [
+    ...indmoney
+      .filter((l) => !l.source)
+      .map((l) => ({ key: `indmoney:${l.kind}:${l.name}`, name: l.name, kind: l.kind, source: 'indmoney' as const, amount: l.amount })),
+    ...manual.map((d) => ({ key: `manual:${d.id}`, name: d.name, kind: d.kind, source: 'manual' as const, amount: d.amount })),
+  ];
 }

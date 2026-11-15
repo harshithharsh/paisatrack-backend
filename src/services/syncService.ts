@@ -4,8 +4,8 @@ import { logger } from '../logger.js';
 import type { PortfolioSource } from '../mcp/types.js';
 import type { Holding, NormalizationReport } from '../domain/types.js';
 import type { Repository, SyncRun, ToolInfo } from '../repositories/types.js';
-import type { UpstoxClient } from '../upstox/client.js';
-import { isUpstoxBroker, upstoxToHoldings } from '../upstox/normalize.js';
+import type { UpstoxClient, UpstoxHolding } from '../upstox/client.js';
+import { applyUpstoxCost } from '../upstox/normalize.js';
 
 export class SyncInProgressError extends Error {
   constructor() {
@@ -132,41 +132,30 @@ export class SyncService {
   }
 
   /**
-   * When an Upstox analytics token is configured, Upstox's own holdings (with real average cost)
-   * replace INDmoney's Upstox rows, so nothing is counted twice. On any Upstox error the INDmoney rows
-   * are kept and the sync says why.
+   * Upstox is not called during syncs. If you have run "Sync once" on the Connections page, the stored Upstox copy
+   * gives INDmoney's Upstox rows their purchase cost (INDmoney only knows today's value); prices stay INDmoney's.
    */
-  private async mergeUpstox(holdings: Holding[], report: NormalizationReport, warnings: string[], runId: number): Promise<Holding[]> {
-    const upstox = this.options.upstox;
-    if (!upstox?.configured) {
-      report.upstox = { status: 'not_configured', holdings: 0, replaced: 0, error: null };
+  private async mergeUpstox(holdings: Holding[], report: NormalizationReport, warnings: string[], _runId: number): Promise<Holding[]> {
+    const snapshot = await this.repo.latestUpstoxSnapshot();
+    if (!snapshot) {
+      report.upstox = { status: 'not_synced', holdings: 0, replaced: 0, added: 0, snapshotAt: null, error: null };
       return holdings;
     }
-    try {
-      const rows = await upstox.longTermHoldings();
-      if (this.options.storeRawPayloads) await this.repo.saveRawPayload(runId, 'upstox:long-term-holdings', {}, rows);
-      const fromUpstox = upstoxToHoldings(rows);
-      const replaced = holdings.filter((h) => isUpstoxBroker(h.broker)).length;
-      const merged = [...holdings.filter((h) => !isUpstoxBroker(h.broker)), ...fromUpstox];
-      report.upstox = { status: 'ok', holdings: fromUpstox.length, replaced, error: null };
-      report.holdingsFound = merged.length;
-      // Warnings counted before the merge no longer describe the Upstox rows; recount them.
-      const stale = /^(\d+) holding\(s\) (at linked brokers reported|have no invested amount)/;
-      report.warnings = report.warnings.filter((w) => !stale.test(w));
-      const linkedNoCost = merged.filter((h) => h.source !== 'upstox' && h.broker && !isUpstoxBroker(h.broker) && h.investedAmount === null && h.broker.toLowerCase() !== 'indmoney').length;
-      if (linkedNoCost) {
-        report.warnings.push(`${linkedNoCost} holding(s) at linked brokers reported an invested amount equal to today's value (no cost data shared with INDmoney); treated as unknown cost.`);
-      }
-      const noCost = merged.filter((h) => h.investedAmount === null).length;
-      if (noCost) report.warnings.push(`${noCost} holding(s) have no invested amount; their P&L and return are unavailable.`);
-      warnings.push(`Upstox: ${fromUpstox.length} holding(s) loaded with average cost, replacing ${replaced} INDmoney row(s).`);
-      return merged;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      report.upstox = { status: 'error', holdings: 0, replaced: 0, error: message };
-      warnings.push(`Upstox: ${message} INDmoney's Upstox rows are shown instead.`);
-      logger.warn('Upstox fetch failed', { error: message });
-      return holdings;
+    const { holdings: merged, replaced, added } = applyUpstoxCost(holdings, snapshot.rows as UpstoxHolding[]);
+    report.upstox = { status: 'ok', holdings: snapshot.rows.length, replaced, added, snapshotAt: snapshot.fetchedAt, error: null };
+    report.holdingsFound = merged.length;
+    // Warnings counted before the cost was applied no longer describe the Upstox rows; recount them.
+    const stale = /^(\d+) holding\(s\) (at linked brokers reported|have no invested amount)/;
+    report.warnings = report.warnings.filter((w) => !stale.test(w));
+    const linkedNoCost = merged.filter((h) => h.broker && h.broker.toLowerCase() !== 'indmoney' && h.investedAmount === null).length;
+    if (linkedNoCost) {
+      report.warnings.push(`${linkedNoCost} holding(s) at linked brokers reported an invested amount equal to today's value (no cost data shared with INDmoney); treated as unknown cost.`);
     }
+    const noCost = merged.filter((h) => h.investedAmount === null).length;
+    if (noCost) report.warnings.push(`${noCost} holding(s) have no invested amount; their P&L and return are unavailable.`);
+    if (replaced || added) {
+      warnings.push(`Upstox: from the copy synced ${snapshot.fetchedAt.slice(0, 10)}, purchase cost applied to ${replaced} holding(s) and ${added} holding(s) INDmoney doesn't report added at that day's prices.`);
+    }
+    return merged;
   }
 }

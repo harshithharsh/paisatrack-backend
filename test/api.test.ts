@@ -40,7 +40,11 @@ describe('REST API', () => {
     expect(summary.body.summary.holdingsCount).toBe(7);
     // One mock holding has an unknown cost basis, so it is excluded from invested/P&L.
     expect(summary.body.summary.coverage.withCostBasis).toBe(6);
-    expect(summary.body.summary.netWorth).toBeNull();
+    // PaisaTrack's own net worth: holdings minus liabilities.
+    const nw = summary.body.summary.netWorth;
+    expect(nw.source).toBe('paisatrack');
+    expect(nw.assets).toBe(summary.body.summary.totalCurrentValue);
+    expect(nw.value).toBeCloseTo(nw.assets - nw.liabilities, 2);
 
     const holdings = await request(app).get('/api/portfolio/holdings');
     expect(holdings.body.holdings).toHaveLength(7);

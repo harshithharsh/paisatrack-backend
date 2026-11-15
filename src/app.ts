@@ -10,6 +10,15 @@ import { goalsRouter } from './routes/goals.js';
 import { UpstoxClient } from './upstox/client.js';
 import { manualInvestmentsRouter } from './routes/manualInvestments.js';
 import { manualLiabilitiesRouter } from './routes/manualLiabilities.js';
+import { rewardsRouter } from './routes/rewards.js';
+import { budgetRouter } from './routes/budget.js';
+import { assistantRouter } from './routes/assistant.js';
+import { settingsRouter } from './routes/settings.js';
+import type { CreateMessage } from './services/assistant.js';
+import { createFxService, type FxService } from './services/fx.js';
+import { createAuth } from './security/auth.js';
+import { hostCheck } from './security/hostCheck.js';
+import { SecretBox } from './security/crypto.js';
 import { SyncService } from './services/syncService.js';
 
 export function createSource(config: Config, repo: Repository): PortfolioSource {
@@ -20,7 +29,14 @@ export function createApp(
   config: Config,
   repo: Repository,
   source: PortfolioSource = createSource(config, repo),
-  options: { today?: () => string; upstox?: UpstoxClient } = {},
+  options: {
+    today?: () => string; upstox?: UpstoxClient; fx?: FxService;
+    /** Claude client for the assistant (tests pass a fake). */
+    assistantClient?: (apiKey: string) => CreateMessage;
+    /** fetch used for Google's Gemini API (tests pass a fake). */
+    geminiFetch?: typeof fetch;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
   const sync = new SyncService(source, repo, {
@@ -30,15 +46,39 @@ export function createApp(
   });
   const app = express();
   app.disable('x-powered-by');
+  // Only requests addressed to this computer (blocks DNS-rebinding from other web pages).
+  app.use(hostCheck([config.FRONTEND_URL, config.BACKEND_URL]));
   app.use(cors({ origin: config.FRONTEND_URL }));
+  app.use('/api/budget/import', express.json({ limit: '5mb' }));
+  // A long chat carries its whole history (with Claude's thinking blocks) on every message.
+  // Chat messages can carry attached files (up to 8 MB, which is about 11 MB once encoded).
+  app.use('/api/assistant', express.json({ limit: '14mb' }));
   app.use(express.json({ limit: '100kb' }));
+  // Once a login has been created, everything below needs a signed-in session (cookie). Before that the app is open
+  // so the login can be set up.
+  const auth = createAuth(repo);
+  app.use('/api/auth', auth.router);
+  app.use('/api', auth.guard);
   // INDmoney access is read-only: there are no trade, order or transfer routes.
-  // The only writes are to this app's own tables (goals, manual investments, manual liabilities).
+  // The only writes are to this app's own tables (goals, manual investments, manual liabilities, budget, settings).
+  // The assistant sends budget data to Anthropic's API only when you have added your own API key in Settings.
   app.use('/api/investments/manual', manualInvestmentsRouter(repo));
   app.use('/api/liabilities/manual', manualLiabilitiesRouter(repo));
+  app.use('/api/rewards', rewardsRouter(repo, options.today));
+  const budget = budgetRouter({ repo, dataSource: source.dataSource, fx: options.fx ?? createFxService() });
+  app.use('/api/budget', budget);
+  // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
+  let box: SecretBox | undefined;
+  try {
+    box = config.TOKEN_ENCRYPTION_KEY ? new SecretBox(config.TOKEN_ENCRYPTION_KEY) : undefined;
+  } catch {
+    box = undefined;
+  }
+  app.use('/api/settings', settingsRouter(repo, options.env, options.geminiFetch, box));
+  app.use('/api/assistant', assistantRouter({ repo, budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box }));
   app.use('/api/goals', goalsRouter({ repo, dataSource: source.dataSource, today: options.today }));
   app.use('/api', apiRouter({ config, repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);
-  return { app, sync };
+  return { app, sync, source };
 }

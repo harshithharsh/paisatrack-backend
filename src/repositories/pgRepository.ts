@@ -1,8 +1,13 @@
 import type pg from 'pg';
-import type { DataSource, Holding } from '../domain/types.js';
+import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
+import { PHYSICAL_ASSET_TYPES } from '../domain/calculations.js';
+import type { AllocationSlice, DataSource, Holding } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
+import type {
+  AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
+} from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -22,17 +27,21 @@ function toSyncRun(r: Record<string, unknown>): SyncRun {
   };
 }
 
-const GOAL_COLUMNS = `id, name, target_amount, to_char(target_date, 'YYYY-MM-DD') AS target_date, asset_types, holdings,
+const GOAL_COLUMNS = `id, name, kind, target_amount, to_char(target_date, 'YYYY-MM-DD') AS target_date, asset_types, holdings,
+  liabilities, budget_item_ids,
   start_amount, to_char(start_date, 'YYYY-MM-DD') AS start_date, closed_at, closed_amount, enabled, created_at, updated_at`;
 
 function toGoal(r: Record<string, unknown>): Goal {
   return {
     id: r.id as number,
     name: r.name as string,
+    kind: (r.kind as Goal['kind']) ?? 'save',
     targetAmount: Number(r.target_amount),
     targetDate: r.target_date as string,
     assetTypes: r.asset_types as string[],
     holdings: (r.holdings as Goal['holdings']) ?? [],
+    liabilities: (r.liabilities as Goal['liabilities']) ?? [],
+    budgetItemIds: (r.budget_item_ids as number[]) ?? [],
     startAmount: num(r.start_amount),
     startDate: r.start_date as string,
     closedAt: iso(r.closed_at),
@@ -58,6 +67,77 @@ function toManualLiability(r: Record<string, unknown>): ManualLiability {
   };
 }
 
+function toBudgetItem(r: Record<string, unknown>): BudgetItem {
+  return {
+    id: r.id as number,
+    categoryId: r.category_id as number,
+    name: r.name as string,
+    planned: Number(r.planned),
+    note: (r.note as string) ?? null,
+    position: r.position as number,
+  };
+}
+
+function toTransaction(r: Record<string, unknown>): BudgetTransaction {
+  return {
+    id: r.id as number,
+    date: r.txn_date as string,
+    amount: Number(r.amount),
+    categoryId: r.category_id as number,
+    itemId: (r.item_id as number) ?? null,
+    account: r.account_kind ? { kind: r.account_kind as AccountKind, name: r.account_name as string } : null,
+    description: (r.description as string) ?? null,
+    currency: (r.currency as BudgetTransaction['currency']) ?? 'INR',
+    foreignAmount: num(r.foreign_amount),
+    fxRate: num(r.fx_rate),
+    createdAt: iso(r.created_at)!,
+  };
+}
+
+/**
+ * A snapshot's financial-assets totals (everything but real estate and vehicles). Syncs that predate the
+ * stored `financial` summary are worked out from their allocation, which has no invested amounts.
+ */
+function financialTotals(summary: { financial?: { totalCurrentValue?: number | null; totalInvested?: number | null } }, allocation: AllocationSlice[] | null) {
+  if (summary.financial) {
+    return { financialCurrentValue: summary.financial.totalCurrentValue ?? null, financialInvested: summary.financial.totalInvested ?? null };
+  }
+  const value = (allocation ?? []).filter((a) => !PHYSICAL_ASSET_TYPES.has(a.assetType)).reduce((t, a) => t + (a.currentValue ?? 0), 0);
+  return { financialCurrentValue: allocation?.length ? Math.round(value * 100) / 100 : null, financialInvested: null };
+}
+
+const REWARD_COLUMNS = `id, name, points, value_inr, to_char(expires_on, 'YYYY-MM-DD') AS expires_on, updated_at`;
+
+function toReward(r: Record<string, unknown>, entries: Record<string, unknown>[]): RewardProgram {
+  return {
+    id: r.id as number,
+    name: r.name as string,
+    points: Number(r.points),
+    value: num(r.value_inr),
+    expiresOn: (r.expires_on as string) ?? null,
+    updatedAt: iso(r.updated_at)!,
+    history: entries.map((e) => ({ id: e.id as number, date: e.entry_date as string, points: Number(e.points), note: (e.note as string) ?? null })),
+  };
+}
+
+const ACCOUNT_COLUMNS = 'id, kind, name, balance, currency, balance_updated_at, reference_key, position';
+
+function toAccount(r: Record<string, unknown>): StoredBudgetAccount {
+  return {
+    id: r.id as number,
+    kind: r.kind as AccountKind,
+    name: r.name as string,
+    balance: num(r.balance),
+    currency: (r.currency as StoredBudgetAccount['currency']) ?? 'INR',
+    balanceUpdatedAt: iso(r.balance_updated_at),
+    referenceKey: (r.reference_key as string) ?? null,
+    position: r.position as number,
+  };
+}
+
+const TXN_COLUMNS = `id, to_char(txn_date, 'YYYY-MM-DD') AS txn_date, amount, category_id, item_id, account_kind, account_name, description,
+  currency, foreign_amount, fx_rate, created_at`;
+
 function toManual(r: Record<string, unknown>): ManualInvestment {
   return {
     id: r.id as number,
@@ -81,6 +161,16 @@ export class PgRepository implements Repository {
     } catch {
       return false;
     }
+  }
+
+  async saveUpstoxSnapshot(rows: unknown[]) {
+    const { rows: r } = await this.pool.query('INSERT INTO upstox_snapshots (rows) VALUES ($1) RETURNING fetched_at', [JSON.stringify(rows)]);
+    return { fetchedAt: new Date(r[0].fetched_at).toISOString() };
+  }
+
+  async latestUpstoxSnapshot() {
+    const { rows } = await this.pool.query('SELECT fetched_at, rows FROM upstox_snapshots ORDER BY fetched_at DESC, id DESC LIMIT 1');
+    return rows[0] ? { fetchedAt: new Date(rows[0].fetched_at).toISOString(), rows: rows[0].rows as unknown[] } : null;
   }
 
   async getSecret(key: string) {
@@ -202,7 +292,7 @@ export class PgRepository implements Repository {
 
   async performanceHistory(dataSource: DataSource, limit = 365): Promise<PerformancePoint[]> {
     const { rows } = await this.pool.query(
-      `SELECT captured_at, summary FROM portfolio_snapshots WHERE data_source = $1
+      `SELECT captured_at, summary, allocation FROM portfolio_snapshots WHERE data_source = $1
        ORDER BY captured_at DESC LIMIT $2`,
       [dataSource, limit],
     );
@@ -211,6 +301,7 @@ export class PgRepository implements Repository {
       totalCurrentValue: r.summary.totalCurrentValue ?? null,
       totalInvested: r.summary.totalInvested ?? null,
       totalProfitLoss: r.summary.totalProfitLoss ?? null,
+      ...financialTotals(r.summary, r.allocation),
     }));
   }
 
@@ -221,9 +312,10 @@ export class PgRepository implements Repository {
 
   async createGoal(g: GoalInput, b: GoalBaseline) {
     const { rows } = await this.pool.query(
-      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${GOAL_COLUMNS}`,
-      [g.name, g.targetAmount, g.targetDate, g.assetTypes, JSON.stringify(g.holdings), b.startAmount, b.startDate],
+      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date, kind, liabilities, budget_item_ids)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${GOAL_COLUMNS}`,
+      [g.name, g.targetAmount, g.targetDate, g.assetTypes, JSON.stringify(g.holdings), b.startAmount, b.startDate,
+        g.kind, JSON.stringify(g.liabilities), g.budgetItemIds],
     );
     return toGoal(rows[0]);
   }
@@ -231,12 +323,13 @@ export class PgRepository implements Repository {
   async updateGoal(id: number, g: GoalInput, b?: GoalBaseline) {
     const { rows } = await this.pool.query(
       `UPDATE goals SET name = $2, target_amount = $3, target_date = $4, asset_types = $5, holdings = $9,
+         kind = $10, liabilities = $11, budget_item_ids = $12,
          start_amount = CASE WHEN $6::boolean THEN $7::numeric ELSE start_amount END,
          start_date = CASE WHEN $6::boolean THEN $8::date ELSE start_date END,
          updated_at = now()
        WHERE id = $1 RETURNING ${GOAL_COLUMNS}`,
       [id, g.name, g.targetAmount, g.targetDate, g.assetTypes, b !== undefined, b?.startAmount ?? null, b?.startDate ?? null,
-        JSON.stringify(g.holdings)],
+        JSON.stringify(g.holdings), g.kind, JSON.stringify(g.liabilities), g.budgetItemIds],
     );
     return rows[0] ? toGoal(rows[0]) : null;
   }
@@ -317,5 +410,319 @@ export class PgRepository implements Repository {
   async deleteManualLiability(id: number) {
     const { rowCount } = await this.pool.query('DELETE FROM manual_liabilities WHERE id = $1', [id]);
     return (rowCount ?? 0) > 0;
+  }
+
+  async getBudgetPlan() {
+    const [c, it] = await Promise.all([
+      this.pool.query('SELECT id, name, kind, position FROM budget_categories ORDER BY position, id'),
+      this.pool.query('SELECT * FROM budget_items ORDER BY position, id'),
+    ]);
+    return { categories: c.rows as BudgetCategory[], items: it.rows.map(toBudgetItem) };
+  }
+
+  async replaceBudgetPlan(plan: BudgetPlanInput): Promise<PlanImportResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const keepItemIds: number[] = [];
+      const keepCatIds: number[] = [];
+      let kept = 0;
+      let items = 0;
+      for (const [ci, cat] of plan.categories.entries()) {
+        const { rows } = await client.query(
+          `INSERT INTO budget_categories (name, kind, position) VALUES ($1, $2, $3)
+           ON CONFLICT (name) DO UPDATE SET kind = EXCLUDED.kind, position = EXCLUDED.position RETURNING id`,
+          [cat.name, cat.kind, ci],
+        );
+        const catId = rows[0].id as number;
+        keepCatIds.push(catId);
+        for (const [ii, item] of cat.items.entries()) {
+          const res = await client.query(
+            `INSERT INTO budget_items (category_id, name, planned, note, position) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (category_id, name) DO UPDATE SET planned = EXCLUDED.planned, note = EXCLUDED.note, position = EXCLUDED.position
+             RETURNING id, (xmax <> 0) AS existed`,
+            [catId, item.name, item.planned, item.note, ii],
+          );
+          keepItemIds.push(res.rows[0].id);
+          if (res.rows[0].existed) kept++;
+          items++;
+        }
+      }
+      // Only categories in the file lose lines that are no longer in it; categories added in the app stay as they are.
+      const removed = await client.query('DELETE FROM budget_items WHERE category_id = ANY($1) AND NOT (id = ANY($2))', [keepCatIds, keepItemIds]);
+      await client.query('COMMIT');
+      return { categories: plan.categories.length, items, kept, removed: removed.rowCount ?? 0 };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async createBudgetCategory(input: { name: string; kind: BudgetKind }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO budget_categories (name, kind, position)
+       SELECT $1, $2, COALESCE(MAX(position) + 1, 0) FROM budget_categories
+       RETURNING id, name, kind, position`,
+      [input.name, input.kind],
+    );
+    return rows[0] as BudgetCategory;
+  }
+
+  async updateBudgetCategory(id: number, input: { name: string; kind: BudgetKind }) {
+    const { rows } = await this.pool.query(
+      'UPDATE budget_categories SET name = $2, kind = $3 WHERE id = $1 RETURNING id, name, kind, position',
+      [id, input.name, input.kind],
+    );
+    return (rows[0] as BudgetCategory) ?? null;
+  }
+
+  async deleteBudgetCategory(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM budget_categories WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async createBudgetItem(categoryId: number, input: BudgetItemInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO budget_items (category_id, name, planned, note, position)
+       SELECT $1, $2, $3, $4, COALESCE(MAX(position) + 1, 0) FROM budget_items WHERE category_id = $1
+       RETURNING *`,
+      [categoryId, input.name, input.planned, input.note],
+    );
+    return rows[0] ? toBudgetItem(rows[0]) : null;
+  }
+
+  async updateBudgetItem(id: number, input: BudgetItemInput) {
+    const { rows } = await this.pool.query(
+      'UPDATE budget_items SET name = $2, planned = $3, note = $4 WHERE id = $1 RETURNING *',
+      [id, input.name, input.planned, input.note],
+    );
+    return rows[0] ? toBudgetItem(rows[0]) : null;
+  }
+
+  async deleteBudgetItem(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM budget_items WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async listBudgetTransactions(month: string) {
+    const { rows } = await this.pool.query(
+      `SELECT ${TXN_COLUMNS} FROM budget_transactions
+       WHERE txn_date >= to_date($1, 'YYYY-MM') AND txn_date < to_date($1, 'YYYY-MM') + interval '1 month'
+       ORDER BY txn_date DESC, id DESC`,
+      [month],
+    );
+    return rows.map(toTransaction);
+  }
+
+  async getBudgetTransaction(id: number) {
+    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE id = $1`, [id]);
+    return rows[0] ? toTransaction(rows[0]) : null;
+  }
+
+  async listBudgetTransactionsCreatedAfter(at: string) {
+    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE created_at > $1::timestamptz`, [at]);
+    return rows.map(toTransaction);
+  }
+
+  async budgetLineHistory(itemId: number) {
+    const { rows } = await this.pool.query(
+      `SELECT to_char(txn_date, 'YYYY-MM') AS month, SUM(amount) AS amount, COUNT(*)::int AS count
+       FROM budget_transactions WHERE item_id = $1 GROUP BY 1 ORDER BY 1`,
+      [itemId],
+    );
+    return rows.map((r) => ({ month: r.month as string, amount: Math.round(Number(r.amount) * 100) / 100, count: r.count as number }));
+  }
+
+  async createBudgetTransaction(t: BudgetTransactionInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO budget_transactions (txn_date, amount, category_id, item_id, account_kind, account_name, description, currency, foreign_amount, fx_rate)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${TXN_COLUMNS}`,
+      [t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate],
+    );
+    return toTransaction(rows[0]);
+  }
+
+  async updateBudgetTransaction(id: number, t: BudgetTransactionInput) {
+    const { rows } = await this.pool.query(
+      `UPDATE budget_transactions SET txn_date = $2, amount = $3, category_id = $4, item_id = $5, account_kind = $6, account_name = $7, description = $8,
+         currency = $9, foreign_amount = $10, fx_rate = $11
+       WHERE id = $1 RETURNING ${TXN_COLUMNS}`,
+      [id, t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate],
+    );
+    return rows[0] ? toTransaction(rows[0]) : null;
+  }
+
+  async listRewardPrograms() {
+    const [programs, entries] = await Promise.all([
+      this.pool.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs ORDER BY position, id`),
+      this.pool.query(`SELECT id, program_id, to_char(entry_date, 'YYYY-MM-DD') AS entry_date, points, note FROM reward_entries
+                       ORDER BY entry_date DESC, id DESC`),
+    ]);
+    return programs.rows.map((r) => toReward(r, entries.rows.filter((e) => e.program_id === r.id)));
+  }
+
+  private async rewardById(client: pg.Pool, id: number) {
+    const [p, e] = await Promise.all([
+      client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1`, [id]),
+      client.query(`SELECT id, program_id, to_char(entry_date, 'YYYY-MM-DD') AS entry_date, points, note FROM reward_entries
+                    WHERE program_id = $1 ORDER BY entry_date DESC, id DESC`, [id]),
+    ]);
+    return p.rows[0] ? toReward(p.rows[0], e.rows) : null;
+  }
+
+  async createRewardProgram(input: RewardProgramInput, startDate: string) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `INSERT INTO reward_programs (name, points, value_inr, expires_on, position)
+         SELECT $1, $2, $3, $4, COALESCE(MAX(position) + 1, 0) FROM reward_programs RETURNING id`,
+        [input.name, input.points, input.value, input.expiresOn],
+      );
+      await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, 'Starting balance')`,
+        [rows[0].id, startDate, input.points]);
+      await client.query('COMMIT');
+      return (await this.rewardById(this.pool, rows[0].id))!;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async updateRewardProgram(id: number, input: RewardProgramInput, today: string) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const before = await client.query('SELECT points FROM reward_programs WHERE id = $1 FOR UPDATE', [id]);
+      if (!before.rowCount) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const diff = input.points - Number(before.rows[0].points);
+      await client.query(
+        'UPDATE reward_programs SET name = $2, points = $3, value_inr = $4, expires_on = $5, updated_at = now() WHERE id = $1',
+        [id, input.name, input.points, input.value, input.expiresOn],
+      );
+      if (diff !== 0) {
+        await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, 'Adjusted')`, [id, today, diff]);
+      }
+      await client.query('COMMIT');
+      return this.rewardById(this.pool, id);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteRewardProgram(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM reward_programs WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async addRewardEntry(programId: number, entry: RewardEntryInput) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cur = await client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1 FOR UPDATE`, [programId]);
+      if (!cur.rowCount) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const next = applyEntry(toReward(cur.rows[0], []), entry);
+      if (!next) {
+        await client.query('ROLLBACK');
+        return 'insufficient' as const;
+      }
+      await client.query('UPDATE reward_programs SET points = $2, value_inr = $3, expires_on = $4, updated_at = now() WHERE id = $1',
+        [programId, next.points, next.value, next.expiresOn]);
+      await client.query('INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, $4)',
+        [programId, entry.date, entry.points, entry.note]);
+      await client.query('COMMIT');
+      return this.rewardById(this.pool, programId);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listBudgetAccounts() {
+    const { rows } = await this.pool.query(`SELECT ${ACCOUNT_COLUMNS} FROM budget_accounts ORDER BY position, id`);
+    return rows.map(toAccount);
+  }
+
+  async createBudgetAccount(a: BudgetAccountInput & { referenceKey?: string | null }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO budget_accounts (kind, name, balance, balance_updated_at, reference_key, position, currency)
+       SELECT $1, $2, $3, CASE WHEN $3::numeric IS NULL THEN NULL ELSE now() END, $4, COALESCE(MAX(position) + 1, 0), $5 FROM budget_accounts
+       RETURNING ${ACCOUNT_COLUMNS}`,
+      [a.kind, a.name, a.balance, a.referenceKey ?? null, a.currency],
+    );
+    return toAccount(rows[0]);
+  }
+
+  async updateBudgetAccount(id: number, a: BudgetAccountInput) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const before = await client.query('SELECT kind, name FROM budget_accounts WHERE id = $1 FOR UPDATE', [id]);
+      if (!before.rowCount) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const { rows } = await client.query(
+        `UPDATE budget_accounts SET kind = $2, name = $3, currency = $5,
+           balance_updated_at = CASE WHEN $4::numeric IS NULL THEN NULL ELSE now() END,
+           balance = $4
+         WHERE id = $1 RETURNING ${ACCOUNT_COLUMNS}`,
+        [id, a.kind, a.name, a.balance, a.currency],
+      );
+      // Transactions name their account, so a rename carries over to them.
+      await client.query(
+        'UPDATE budget_transactions SET account_kind = $3, account_name = $4 WHERE account_kind = $1 AND account_name = $2',
+        [before.rows[0].kind, before.rows[0].name, a.kind, a.name],
+      );
+      await client.query('COMMIT');
+      return toAccount(rows[0]);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteBudgetAccount(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM budget_accounts WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async deleteBudgetTransaction(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM budget_transactions WHERE id = $1', [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async savingsHistory(dataSource: DataSource, assetType: string): Promise<SavingsPoint[]> {
+    const { rows } = await this.pool.query(
+      `SELECT s.captured_at, h.asset_name, h.current_value
+       FROM portfolio_snapshots s JOIN holdings h ON h.snapshot_id = s.id
+       WHERE s.data_source = $1 AND h.asset_type = $2 AND h.current_value IS NOT NULL
+       ORDER BY s.captured_at, h.asset_name`,
+      [dataSource, assetType],
+    );
+    const byTime = new Map<string, SavingsPoint>();
+    for (const r of rows) {
+      const at = iso(r.captured_at)!;
+      if (!byTime.has(at)) byTime.set(at, { capturedAt: at, accounts: [] });
+      byTime.get(at)!.accounts.push({ name: r.asset_name, balance: Number(r.current_value) });
+    }
+    return [...byTime.values()];
   }
 }

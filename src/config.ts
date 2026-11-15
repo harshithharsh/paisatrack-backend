@@ -5,6 +5,8 @@ const emptyToUndefined = (v: unknown) => (v === '' ? undefined : v);
 
 const schema = z.object({
   PORT: z.coerce.number().default(4000),
+  /** Network address to listen on. 127.0.0.1 = only this computer; the API has no login, so keep it local. */
+  HOST: z.string().default('127.0.0.1'),
   FRONTEND_URL: z.string().url().default('http://localhost:5173'),
   BACKEND_URL: z.string().url().default('http://localhost:4000'),
   DATABASE_URL: z.string().default('postgres://localhost:5432/finance_dashboard'),
@@ -22,6 +24,8 @@ const schema = z.object({
     .preprocess(emptyToUndefined, z.enum(['true', 'false']).default('true'))
     .transform((v) => v === 'true'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  /** Refresh automatically once the last sync is this many hours old (0 turns it off). */
+  AUTO_REFRESH_HOURS: z.coerce.number().min(0).max(24 * 30).default(24),
 });
 
 export type Config = z.infer<typeof schema> & { toolArgs: Record<string, Record<string, unknown>> };

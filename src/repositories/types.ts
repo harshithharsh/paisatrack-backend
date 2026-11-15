@@ -1,6 +1,10 @@
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
+import type { RewardEntryInput, RewardProgram, RewardProgramInput } from '../domain/rewards.js';
+import type {
+  BudgetAccountInput, BudgetCategory, BudgetItem, BudgetKind, StoredBudgetAccount, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
+} from '../domain/budget.js';
 import type { AllocationSlice, DataSource, Holding, LiabilitiesReport, NormalizationReport, PortfolioSummary } from '../domain/types.js';
 
 export interface ToolInfo {
@@ -41,11 +45,18 @@ export interface PerformancePoint {
   totalCurrentValue: number | null;
   totalInvested: number | null;
   totalProfitLoss: number | null;
+  /** Everything except real estate and vehicles. */
+  financialCurrentValue: number | null;
+  /** null for syncs made before the app recorded financial totals. */
+  financialInvested: number | null;
 }
 
 export interface Repository {
   ping(): Promise<boolean>;
   getSecret(key: string): Promise<string | null>;
+  /** Upstox holdings stored by a one-time sync; the latest copy is what syncs use. */
+  saveUpstoxSnapshot(rows: unknown[]): Promise<{ fetchedAt: string }>;
+  latestUpstoxSnapshot(): Promise<{ fetchedAt: string; rows: unknown[] } | null>;
   setSecret(key: string, value: string): Promise<void>;
   deleteSecrets(keys: string[]): Promise<void>;
 
@@ -80,4 +91,47 @@ export interface Repository {
   createManualLiability(input: ManualLiabilityInput): Promise<ManualLiability>;
   updateManualLiability(id: number, input: ManualLiabilityInput): Promise<ManualLiability | null>;
   deleteManualLiability(id: number): Promise<boolean>;
+
+  getBudgetPlan(): Promise<{ categories: BudgetCategory[]; items: BudgetItem[] }>;
+  /**
+   * Upsert categories and lines by name. In the categories the plan names, lines missing from it are
+   * removed and their transactions stay in the category. Categories the plan doesn't name are kept.
+   */
+  replaceBudgetPlan(plan: BudgetPlanInput): Promise<PlanImportResult>;
+  /** Adds a category at the end. Throws on a duplicate name. */
+  createBudgetCategory(input: { name: string; kind: BudgetKind }): Promise<BudgetCategory>;
+  /** Throws on a duplicate name. */
+  updateBudgetCategory(id: number, input: { name: string; kind: BudgetKind }): Promise<BudgetCategory | null>;
+  /** Removes the category with its lines and transactions. */
+  deleteBudgetCategory(id: number): Promise<boolean>;
+  createBudgetItem(categoryId: number, input: BudgetItemInput): Promise<BudgetItem | null>;
+  updateBudgetItem(id: number, input: BudgetItemInput): Promise<BudgetItem | null>;
+  deleteBudgetItem(id: number): Promise<boolean>;
+  listRewardPrograms(): Promise<RewardProgram[]>;
+  /** Also records the starting balance as the first history entry. Throws on a duplicate name. */
+  createRewardProgram(input: RewardProgramInput, startDate: string): Promise<RewardProgram>;
+  /** Name, value and expiry; a change in points is recorded as an adjustment. Throws on a duplicate name. */
+  updateRewardProgram(id: number, input: RewardProgramInput, today: string): Promise<RewardProgram | null>;
+  deleteRewardProgram(id: number): Promise<boolean>;
+  /** Earn (+) or use (−) points; the ₹ value moves at the current value per point. null if the program is gone. */
+  addRewardEntry(programId: number, entry: RewardEntryInput): Promise<RewardProgram | 'insufficient' | null>;
+  listBudgetAccounts(): Promise<StoredBudgetAccount[]>;
+  /** Throws on a duplicate kind + name. */
+  createBudgetAccount(input: BudgetAccountInput & { referenceKey?: string | null }): Promise<StoredBudgetAccount>;
+  /** Renaming also renames the account on its transactions. Throws on a duplicate kind + name. */
+  updateBudgetAccount(id: number, input: BudgetAccountInput): Promise<StoredBudgetAccount | null>;
+  /** Transactions keep the account's name. */
+  deleteBudgetAccount(id: number): Promise<boolean>;
+  /** One plan line's transactions added up per month, oldest first (only months that have any). */
+  budgetLineHistory(itemId: number): Promise<{ month: string; amount: number; count: number }[]>;
+  /** Transactions dated in that month (YYYY-MM), newest first. */
+  listBudgetTransactions(month: string): Promise<BudgetTransaction[]>;
+  /** Transactions recorded (created) after this time, any date. */
+  listBudgetTransactionsCreatedAfter(at: string): Promise<BudgetTransaction[]>;
+  getBudgetTransaction(id: number): Promise<BudgetTransaction | null>;
+  createBudgetTransaction(input: BudgetTransactionInput): Promise<BudgetTransaction>;
+  updateBudgetTransaction(id: number, input: BudgetTransactionInput): Promise<BudgetTransaction | null>;
+  deleteBudgetTransaction(id: number): Promise<boolean>;
+  /** Savings-account balances at every sync, from stored holdings. */
+  savingsHistory(dataSource: DataSource, assetType: string): Promise<SavingsPoint[]>;
 }

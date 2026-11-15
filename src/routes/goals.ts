@@ -1,8 +1,10 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { amountCounting, computeGoalProgress, overlaps, type Goal } from '../domain/goals.js';
+import { monthOf } from '../domain/budget.js';
+import { amountCounting, availableDebts, computeGoalProgress, outstandingOn, overlaps, type Debt, type Goal, type GoalProgress } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
 import type { Repository } from '../repositories/types.js';
+import { receiptsFor } from '../services/goalReceipts.js';
 import { portfolioView } from '../services/portfolioView.js';
 
 const isoDate = z
@@ -16,7 +18,9 @@ const isoDate = z
 
 export const goalSchema = z.object({
   name: z.string().trim().min(1, 'Name is required').max(80, 'Keep the name under 80 characters'),
-  targetAmount: z.number().finite().positive('Target must be more than ₹0').max(1e13, 'Target is too large'),
+  kind: z.enum(['save', 'payoff', 'receive']).default('save'),
+  // Pay-off goals don't send a target: it is the outstanding on the linked debts when the goal starts.
+  targetAmount: z.number().finite().positive('Target must be more than ₹0').max(1e13, 'Target is too large').optional(),
   targetDate: isoDate,
   assetTypes: z
     .array(z.string().trim().min(1).max(60))
@@ -28,10 +32,31 @@ export const goalSchema = z.object({
     .max(100)
     .default([])
     .transform((xs) => [...new Map(xs.map((h) => [h.key, h])).values()]),
-}).refine((g) => g.assetTypes.length + g.holdings.length > 0, {
-  message: 'Pick at least one asset type or holding',
-  path: ['assetTypes'],
+  liabilities: z
+    .array(z.object({
+      key: z.string().trim().regex(/^(indmoney:(loan|credit_card|other):.+|manual:\d+)$/, 'Unknown liability').max(200),
+      name: z.string().trim().min(1).max(200),
+      kind: z.enum(['loan', 'credit_card', 'other']),
+    }))
+    .max(50)
+    .default([])
+    .transform((xs) => [...new Map(xs.map((l) => [l.key, l])).values()]),
+  budgetItemIds: z.array(z.number().int().positive()).max(50).default([]).transform((xs) => [...new Set(xs)]),
+}).superRefine((g, ctx) => {
+  if (g.kind === 'payoff') {
+    if (!g.liabilities.length) ctx.addIssue({ code: 'custom', message: 'Pick at least one loan or card to pay off', path: ['liabilities'] });
+    return;
+  }
+  if (g.targetAmount === undefined) ctx.addIssue({ code: 'custom', message: 'Target must be more than ₹0', path: ['targetAmount'] });
+  if (g.kind === 'receive') {
+    if (!g.budgetItemIds.length) ctx.addIssue({ code: 'custom', message: 'Pick the Budget income line the money comes in on', path: ['budgetItemIds'] });
+    return;
+  }
+  if (g.assetTypes.length + g.holdings.length === 0) {
+    ctx.addIssue({ code: 'custom', message: 'Pick at least one asset type or holding', path: ['assetTypes'] });
+  }
 });
+type ParsedGoal = z.infer<typeof goalSchema>;
 
 /** Today's date (YYYY-MM-DD) in the server's local time zone. */
 export const localToday = () => new Date().toLocaleDateString('en-CA');
@@ -60,15 +85,60 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     const view = await portfolioView(repo, dataSource);
     return view.available ? view.holdings : null;
   };
+  const debtsNow = async (): Promise<Debt[]> => {
+    const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
+    return availableDebts(snap?.liabilities?.items ?? [], manual);
+  };
+
+  /**
+   * The goal as stored. A pay-off goal's target is what its debts owe right now and its start is ₹0 paid;
+   * a saving goal's start is what already counts. Returns an error message when a pay-off goal has nothing to clear.
+   */
+  const prepare = async (g: ParsedGoal) => {
+    const budgetItemIds = g.kind !== 'save' ? g.budgetItemIds : [];
+    if (g.kind === 'payoff') {
+      const { outstanding } = outstandingOn(g, await debtsNow());
+      if (!outstanding) return { error: 'Those debts have nothing outstanding to pay off.' } as const;
+      const input = { ...g, targetAmount: outstanding, assetTypes: [], holdings: [], budgetItemIds };
+      return { input, baseline: { startAmount: 0, startDate: today() } } as const;
+    }
+    if (g.kind === 'receive') {
+      // Money to collect starts counting from the 1st of this month, so anything already received this month counts.
+      const input = { ...g, targetAmount: g.targetAmount!, assetTypes: [], holdings: [], liabilities: [], budgetItemIds };
+      return { input, baseline: { startAmount: 0, startDate: `${today().slice(0, 7)}-01` } } as const;
+    }
+    const input = { ...g, targetAmount: g.targetAmount!, liabilities: [], budgetItemIds };
+    return { input, baseline: { startAmount: amountCounting(input, await holdingsNow()), startDate: today() } } as const;
+  };
+
+  /** For pay-off goals linked to Budget lines: the lines' monthly plan and what was recorded this month. */
+  const withBudget = async (progress: GoalProgress[]): Promise<GoalProgress[]> => {
+    if (!progress.some((p) => p.kind !== 'save' && p.budgetItemIds.length)) return progress;
+    const [{ items }, txns] = await Promise.all([repo.getBudgetPlan(), repo.listBudgetTransactions(monthOf(new Date(`${today()}T12:00:00`)))]);
+    return progress.map((p) => {
+      if (p.kind === 'save' || !p.budgetItemIds.length) return p;
+      const lines = items
+        .filter((i) => p.budgetItemIds.includes(i.id))
+        .map((i) => ({
+          id: i.id, name: i.name, planned: i.planned,
+          paidThisMonth: Math.round(txns.filter((t) => t.itemId === i.id).reduce((a, t) => a + t.amount, 0) * 100) / 100,
+        }));
+      if (!lines.length) return p;
+      const sum = (k: 'planned' | 'paidThisMonth') => Math.round(lines.reduce((a, l) => a + l[k], 0) * 100) / 100;
+      return { ...p, budget: { lines, planned: sum('planned'), paidThisMonth: sum('paidThisMonth') } };
+    });
+  };
 
   r.get('/', wrap(async (_req, res) => {
-    const [stored, view] = await Promise.all([repo.listGoals(), portfolioView(repo, dataSource)]);
+    const [stored, view, debts, { categories, items }] = await Promise.all([
+      repo.listGoals(), portfolioView(repo, dataSource), debtsNow(), repo.getBudgetPlan(),
+    ]);
     const snap = view.snapshot;
     const holdings = view.available ? view.holdings : null;
     // Goals saved before any sync (or before baselines existed) get their baseline on first sight of data.
     const goals: Goal[] = [];
     for (const g of stored) {
-      if (g.startAmount === null && holdings && !g.closedAt) {
+      if (g.kind === 'save' && g.startAmount === null && holdings && !g.closedAt) {
         goals.push((await repo.updateGoal(g.id, g, { startAmount: amountCounting(g, holdings), startDate: g.startDate })) ?? g);
       } else goals.push(g);
     }
@@ -76,7 +146,11 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
       dataSource,
       asOf: snap?.capturedAt ?? null,
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
-      goals: goals.map((g) => computeGoalProgress(g, holdings, today())),
+      goals: await withBudget(await Promise.all(goals.map(async (g) => {
+        if (g.kind !== 'receive') return computeGoalProgress(g, holdings, today(), debts);
+        const { total, schedule } = await receiptsFor(repo, g, today());
+        return { ...computeGoalProgress(g, holdings, today(), debts, total), schedule };
+      }))),
       overlappingAssetTypes: overlaps(goals.filter((g) => !g.closedAt && g.enabled), holdings),
       availableAssetTypes: view.allocation.map((a) => ({ assetType: a.assetType, currentValue: a.currentValue })),
       availableHoldings:
@@ -84,14 +158,23 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
           ?.filter((h) => h.currency === 'INR' && h.currentValue !== null)
           .map((h) => ({ key: h.id, name: h.assetName, assetType: h.assetType, broker: h.broker, currentValue: h.currentValue }))
           .sort((a, b) => b.currentValue! - a.currentValue!) ?? [],
+      availableLiabilities: debts,
+      // Budget lines a goal can link: expense lines for pay-off goals (Debt Repayment first), income lines for money to receive.
+      availableBudgetLines: items
+        .map((i) => {
+          const c = categories.find((x) => x.id === i.categoryId);
+          return { id: i.id, name: i.name, planned: i.planned, category: c?.name ?? '', kind: c?.kind ?? 'expense' };
+        })
+        .sort((a, b) => Number(/debt|emi|loan/i.test(b.category)) - Number(/debt|emi|loan/i.test(a.category))),
     });
   }));
 
   r.post('/', wrap(async (req, res) => {
     const parsed = goalSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const baseline = { startAmount: amountCounting(parsed.data, await holdingsNow()), startDate: today() };
-    res.status(201).json(await repo.createGoal(parsed.data, baseline));
+    const prepared = await prepare(parsed.data);
+    if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
+    res.status(201).json(await repo.createGoal(prepared.input, prepared.baseline));
   }));
 
   r.put('/:id', wrap(async (req, res) => {
@@ -102,13 +185,27 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     const existing = (await repo.listGoals()).find((g) => g.id === id);
     if (!existing) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     if (existing.closedAt) return res.status(409).json({ error: { code: 'closed', message: 'Reopen this goal before editing it.' } });
-    // Changing what counts toward a goal restarts its pace from today's amount.
+    // Changing what counts toward a goal restarts its pace (and a pay-off goal's target) from today.
     const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+    const g = parsed.data.kind === 'receive' ? { ...parsed.data, assetTypes: [], holdings: [], liabilities: [] } : parsed.data;
     const sameCounted =
-      sameSet(existing.assetTypes, parsed.data.assetTypes) &&
-      sameSet(existing.holdings.map((h) => h.key), parsed.data.holdings.map((h) => h.key));
-    const baseline = sameCounted ? undefined : { startAmount: amountCounting(parsed.data, await holdingsNow()), startDate: today() };
-    const goal = await repo.updateGoal(id, parsed.data, baseline);
+      existing.kind === g.kind &&
+      sameSet(existing.assetTypes, g.kind === 'payoff' ? [] : g.assetTypes) &&
+      sameSet(existing.holdings.map((h) => h.key), g.kind === 'payoff' ? [] : g.holdings.map((h) => h.key)) &&
+      sameSet(existing.liabilities.map((l) => l.key), g.kind === 'payoff' ? g.liabilities.map((l) => l.key) : []);
+    let goal;
+    if (sameCounted) {
+      // A pay-off goal keeps the target it started with; only the name, date and Budget links change.
+      const targetAmount = g.kind === 'payoff' ? existing.targetAmount : g.targetAmount!;
+      goal = await repo.updateGoal(id, {
+        ...g, targetAmount, assetTypes: g.kind === 'payoff' ? [] : g.assetTypes, holdings: g.kind === 'payoff' ? [] : g.holdings,
+        liabilities: g.kind === 'payoff' ? g.liabilities : [], budgetItemIds: g.kind !== 'save' ? g.budgetItemIds : [],
+      });
+    } else {
+      const prepared = await prepare(g);
+      if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
+      goal = await repo.updateGoal(id, prepared.input, prepared.baseline);
+    }
     if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     res.json(goal);
   }));
@@ -118,7 +215,7 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     const goal = id ? (await repo.listGoals()).find((g) => g.id === id) : undefined;
     if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     if (goal.closedAt) return res.status(409).json({ error: { code: 'already_closed', message: 'This goal is already closed.' } });
-    const progress = computeGoalProgress(goal, await holdingsNow(), today());
+    const progress = computeGoalProgress(goal, await holdingsNow(), today(), await debtsNow());
     if (progress.status !== 'achieved') {
       return res.status(409).json({
         error: { code: 'not_achieved', message: 'Only an achieved goal can be closed. Delete it instead if you no longer need it.' },

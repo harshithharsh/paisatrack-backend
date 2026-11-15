@@ -2,6 +2,9 @@ import type { DataSource } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
+import type { BudgetAccountInput, StoredBudgetAccount } from '../domain/budget.js';
+import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
+import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
 
 /** In-memory Repository used by the unit tests. */
@@ -13,12 +16,32 @@ export class MemoryRepository implements Repository {
   goals: Goal[] = [];
   manual: ManualInvestment[] = [];
   liabilities: ManualLiability[] = [];
+  budgetCategories: BudgetCategory[] = [];
+  budgetItems: BudgetItem[] = [];
+  budgetTransactions: BudgetTransaction[] = [];
+  budgetAccounts: StoredBudgetAccount[] = [];
+  rewards: RewardProgram[] = [];
+  private nextRewardId = 1;
+  private nextRewardEntryId = 1;
+  private nextAccountId = 1;
+  private nextTxnId = 1;
+  private nextCatId = 1;
+  private nextItemId = 1;
   private nextLiabilityId = 1;
   private nextManualId = 1;
   private nextGoalId = 1;
 
   async ping() {
     return true;
+  }
+  private upstoxSnapshots: { fetchedAt: string; rows: unknown[] }[] = [];
+  async saveUpstoxSnapshot(rows: unknown[]) {
+    const s = { fetchedAt: new Date().toISOString(), rows: structuredClone(rows) };
+    this.upstoxSnapshots.push(s);
+    return { fetchedAt: s.fetchedAt };
+  }
+  async latestUpstoxSnapshot() {
+    return this.upstoxSnapshots.at(-1) ?? null;
   }
   async getSecret(key: string) {
     return this.secrets.get(key) ?? null;
@@ -62,6 +85,8 @@ export class MemoryRepository implements Repository {
         totalCurrentValue: s.summary.totalCurrentValue,
         totalInvested: s.summary.totalInvested,
         totalProfitLoss: s.summary.totalProfitLoss,
+        financialCurrentValue: s.summary.financial?.totalCurrentValue ?? null,
+        financialInvested: s.summary.financial?.totalInvested ?? null,
       }));
   }
   async listGoals() {
@@ -139,5 +164,186 @@ export class MemoryRepository implements Repository {
     const before = this.liabilities.length;
     this.liabilities = this.liabilities.filter((x) => x.id !== id);
     return this.liabilities.length < before;
+  }
+  async getBudgetPlan() {
+    return { categories: [...this.budgetCategories], items: [...this.budgetItems] };
+  }
+  async replaceBudgetPlan(plan: BudgetPlanInput) {
+    const keepItems = new Set<number>();
+    const keepCats = new Set<number>();
+    let kept = 0;
+    let items = 0;
+    plan.categories.forEach((cat, ci) => {
+      let c = this.budgetCategories.find((x) => x.name === cat.name);
+      if (!c) this.budgetCategories.push((c = { id: this.nextCatId++, name: cat.name, kind: cat.kind, position: ci }));
+      Object.assign(c, { kind: cat.kind, position: ci });
+      keepCats.add(c.id);
+      cat.items.forEach((it, ii) => {
+        let item = this.budgetItems.find((x) => x.categoryId === c!.id && x.name === it.name);
+        if (item) kept++;
+        else this.budgetItems.push((item = { id: this.nextItemId++, categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii }));
+        Object.assign(item, { planned: it.planned, note: it.note, position: ii });
+        keepItems.add(item.id);
+        items++;
+      });
+    });
+    // Only categories in the file lose lines that are no longer in it; categories added in the app stay as they are.
+    const gone = (x: BudgetItem) => keepCats.has(x.categoryId) && !keepItems.has(x.id);
+    const goneIds = new Set(this.budgetItems.filter(gone).map((x) => x.id));
+    this.budgetItems = this.budgetItems.filter((x) => !gone(x));
+    this.budgetTransactions = this.budgetTransactions.map((t) => (t.itemId !== null && goneIds.has(t.itemId) ? { ...t, itemId: null } : t));
+    const removed = goneIds.size;
+    return { categories: plan.categories.length, items, kept, removed };
+  }
+  async createBudgetCategory(input: { name: string; kind: BudgetKind }) {
+    if (this.budgetCategories.some((c) => c.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    const c = { ...input, id: this.nextCatId++, position: Math.max(-1, ...this.budgetCategories.map((x) => x.position)) + 1 };
+    this.budgetCategories.push(c);
+    return c;
+  }
+  async updateBudgetCategory(id: number, input: { name: string; kind: BudgetKind }) {
+    const c = this.budgetCategories.find((x) => x.id === id);
+    if (!c) return null;
+    if (this.budgetCategories.some((x) => x.id !== id && x.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    Object.assign(c, input);
+    return c;
+  }
+  async deleteBudgetCategory(id: number) {
+    const before = this.budgetCategories.length;
+    this.budgetCategories = this.budgetCategories.filter((x) => x.id !== id);
+    this.budgetItems = this.budgetItems.filter((x) => x.categoryId !== id);
+    this.budgetTransactions = this.budgetTransactions.filter((x) => x.categoryId !== id);
+    return this.budgetCategories.length < before;
+  }
+  async createBudgetItem(categoryId: number, input: BudgetItemInput) {
+    if (!this.budgetCategories.some((c) => c.id === categoryId)) return null;
+    const item = { ...input, id: this.nextItemId++, categoryId, position: this.budgetItems.filter((x) => x.categoryId === categoryId).length };
+    this.budgetItems.push(item);
+    return item;
+  }
+  async updateBudgetItem(id: number, input: BudgetItemInput) {
+    const item = this.budgetItems.find((x) => x.id === id);
+    if (!item) return null;
+    Object.assign(item, input);
+    return item;
+  }
+  async deleteBudgetItem(id: number) {
+    const before = this.budgetItems.length;
+    this.budgetItems = this.budgetItems.filter((x) => x.id !== id);
+    this.budgetTransactions = this.budgetTransactions.map((t) => (t.itemId === id ? { ...t, itemId: null } : t));
+    return this.budgetItems.length < before;
+  }
+  async listRewardPrograms() {
+    return this.rewards.map((p) => ({ ...p, history: [...p.history] }));
+  }
+  async createRewardProgram(input: RewardProgramInput, startDate: string) {
+    if (this.rewards.some((p) => p.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    const p: RewardProgram = {
+      ...input, id: this.nextRewardId++, updatedAt: new Date().toISOString(),
+      history: [{ id: this.nextRewardEntryId++, date: startDate, points: input.points, note: 'Starting balance' }],
+    };
+    this.rewards.push(p);
+    return p;
+  }
+  async updateRewardProgram(id: number, input: RewardProgramInput, today: string) {
+    const p = this.rewards.find((x) => x.id === id);
+    if (!p) return null;
+    if (this.rewards.some((x) => x.id !== id && x.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    if (input.points !== p.points) p.history.unshift({ id: this.nextRewardEntryId++, date: today, points: input.points - p.points, note: 'Adjusted' });
+    Object.assign(p, input, { updatedAt: new Date().toISOString() });
+    return p;
+  }
+  async deleteRewardProgram(id: number) {
+    const before = this.rewards.length;
+    this.rewards = this.rewards.filter((x) => x.id !== id);
+    return this.rewards.length < before;
+  }
+  async addRewardEntry(programId: number, entry: RewardEntryInput) {
+    const p = this.rewards.find((x) => x.id === programId);
+    if (!p) return null;
+    const next = applyEntry(p, entry);
+    if (!next) return 'insufficient' as const;
+    Object.assign(p, next, { updatedAt: new Date().toISOString() });
+    p.history.unshift({ id: this.nextRewardEntryId++, date: entry.date, points: entry.points, note: entry.note });
+    p.history.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+    return p;
+  }
+  async listBudgetAccounts() {
+    return [...this.budgetAccounts].sort((a, b) => a.position - b.position || a.id - b.id);
+  }
+  async createBudgetAccount(input: BudgetAccountInput & { referenceKey?: string | null }) {
+    if (this.budgetAccounts.some((a) => a.kind === input.kind && a.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    const a: StoredBudgetAccount = {
+      id: this.nextAccountId++, kind: input.kind, name: input.name, balance: input.balance, currency: input.currency ?? 'INR',
+      balanceUpdatedAt: input.balance === null ? null : new Date().toISOString(), referenceKey: input.referenceKey ?? null,
+      position: this.budgetAccounts.length,
+    };
+    this.budgetAccounts.push(a);
+    return a;
+  }
+  async updateBudgetAccount(id: number, input: BudgetAccountInput) {
+    const a = this.budgetAccounts.find((x) => x.id === id);
+    if (!a) return null;
+    if (this.budgetAccounts.some((x) => x.id !== id && x.kind === input.kind && x.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    for (const t of this.budgetTransactions) {
+      if (t.account?.kind === a.kind && t.account.name === a.name) t.account = { kind: input.kind, name: input.name };
+    }
+    // Saving a balance (even the same number) makes it the new starting point for recorded transactions.
+    a.balanceUpdatedAt = input.balance === null ? null : new Date().toISOString();
+    Object.assign(a, input);
+    return a;
+  }
+  async deleteBudgetAccount(id: number) {
+    const before = this.budgetAccounts.length;
+    this.budgetAccounts = this.budgetAccounts.filter((x) => x.id !== id);
+    return this.budgetAccounts.length < before;
+  }
+  async budgetLineHistory(itemId: number) {
+    const by = new Map<string, { month: string; amount: number; count: number }>();
+    for (const t of this.budgetTransactions.filter((x) => x.itemId === itemId)) {
+      const m = t.date.slice(0, 7);
+      const row = by.get(m) ?? { month: m, amount: 0, count: 0 };
+      row.amount = Math.round((row.amount + t.amount) * 100) / 100;
+      row.count++;
+      by.set(m, row);
+    }
+    return [...by.values()].sort((a, b) => a.month.localeCompare(b.month));
+  }
+  async listBudgetTransactions(month: string) {
+    return this.budgetTransactions
+      .filter((t) => t.date.startsWith(`${month}-`))
+      .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+  }
+  async getBudgetTransaction(id: number) {
+    return this.budgetTransactions.find((t) => t.id === id) ?? null;
+  }
+  async listBudgetTransactionsCreatedAfter(at: string) {
+    const since = Date.parse(at);
+    return this.budgetTransactions.filter((t) => Date.parse(t.createdAt) > since);
+  }
+  async createBudgetTransaction(input: BudgetTransactionInput) {
+    const t = { ...input, id: this.nextTxnId++, createdAt: new Date().toISOString() };
+    this.budgetTransactions.push(t);
+    return t;
+  }
+  async updateBudgetTransaction(id: number, input: BudgetTransactionInput) {
+    const t = this.budgetTransactions.find((x) => x.id === id);
+    if (!t) return null;
+    Object.assign(t, input);
+    return t;
+  }
+  async deleteBudgetTransaction(id: number) {
+    const before = this.budgetTransactions.length;
+    this.budgetTransactions = this.budgetTransactions.filter((x) => x.id !== id);
+    return this.budgetTransactions.length < before;
+  }
+  async savingsHistory(dataSource: DataSource, assetType: string): Promise<SavingsPoint[]> {
+    return this.snapshots
+      .filter((s) => s.dataSource === dataSource)
+      .map((s) => ({
+        capturedAt: s.capturedAt,
+        accounts: s.holdings.filter((h) => h.assetType === assetType && h.currentValue !== null).map((h) => ({ name: h.assetName, balance: h.currentValue! })),
+      }))
+      .filter((p) => p.accounts.length > 0);
   }
 }

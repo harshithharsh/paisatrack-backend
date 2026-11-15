@@ -15,17 +15,74 @@ export interface PortfolioView {
 
 /**
  * The portfolio as the app shows it: the latest INDmoney snapshot with manual investments merged in.
- * Totals and allocation are recomputed so both sources are treated identically; net worth and
- * liabilities stay exactly as INDmoney reported them.
+ * Totals and allocation are recomputed so both sources are treated identically. Net worth is PaisaTrack's own:
+ * all holdings' value minus all liabilities (INDmoney's reported total plus debts you added).
+ * Liabilities stay exactly as INDmoney reported them.
  */
+/** Synced holdings you chose not to see (e.g. one you track by hand instead), matched on name and account. */
+export interface HiddenHolding { name: string; broker: string | null }
+const HIDDEN_KEY = 'holdings:hidden';
+const sameHolding = (h: { assetName: string; broker: string | null }, x: HiddenHolding) =>
+  h.assetName.trim().toLowerCase() === x.name.trim().toLowerCase() && (h.broker ?? '').toLowerCase() === (x.broker ?? '').toLowerCase();
+
+export async function hiddenHoldings(repo: Repository): Promise<HiddenHolding[]> {
+  try {
+    const v = JSON.parse((await repo.getSecret(HIDDEN_KEY)) ?? '[]');
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+export async function setHiddenHoldings(repo: Repository, list: HiddenHolding[]) {
+  await repo.setSecret(HIDDEN_KEY, JSON.stringify(list));
+}
+
+/** Your names for synced asset classes: INDmoney's / Upstox's name → yours (e.g. "Others" → "Watches"). */
+const CLASS_NAMES_KEY = 'holdings:assetTypeNames';
+export async function assetTypeNames(repo: Repository): Promise<Record<string, string>> {
+  try {
+    const v = JSON.parse((await repo.getSecret(CLASS_NAMES_KEY)) ?? '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Renames an asset class (or merges it into another): your own entries in it change type, and synced holdings
+ * that show under it are remembered by their original class name, so they keep syncing under the new name.
+ */
+export async function renameAssetType(repo: Repository, from: string, to: string): Promise<{ manual: number }> {
+  const names = await assetTypeNames(repo);
+  // Original names that currently show as `from` (renamed earlier, or never renamed) now show as `to`.
+  for (const [original, shown] of Object.entries(names)) if (shown === from) names[original] = to;
+  // And a synced class still called `from` (never renamed) shows as `to` too.
+  names[from] = to;
+  for (const [original, shown] of Object.entries(names)) if (original === shown) delete names[original];
+  await repo.setSecret(CLASS_NAMES_KEY, JSON.stringify(names));
+  let manual = 0;
+  for (const m of await repo.listManualInvestments()) {
+    if (m.assetType !== from) continue;
+    await repo.updateManualInvestment(m.id, { name: m.name, assetType: to, quantity: m.quantity, investedAmount: m.investedAmount, currentValue: m.currentValue });
+    manual++;
+  }
+  return { manual };
+}
+
 export async function portfolioView(repo: Repository, dataSource: DataSource): Promise<PortfolioView> {
-  const [snapshot, manual, manualDebts] = await Promise.all([
+  const [snapshot, manual, manualDebts, hidden, names] = await Promise.all([
     repo.latestSnapshot(dataSource),
     repo.listManualInvestments(),
     repo.listManualLiabilities(),
+    hiddenHoldings(repo),
+    assetTypeNames(repo),
   ]);
   const manualHoldings = manual.map(manualToHolding);
-  const holdings = [...(snapshot?.holdings ?? []), ...manualHoldings];
+  // Hidden synced holdings are left out everywhere: lists, totals, allocation, net worth and goals.
+  const synced = (snapshot?.holdings ?? [])
+    .filter((h) => !hidden.some((x) => sameHolding(h, x)))
+    .map((h) => (names[h.assetType] ? { ...h, assetType: names[h.assetType] } : h));
+  const holdings = [...synced, ...manualHoldings];
   const summary = computeSummary(holdings, {
     netWorth: snapshot?.summary.netWorth?.value ?? null,
     liabilities: snapshot?.summary.liabilities?.value ?? null,
@@ -33,6 +90,15 @@ export async function portfolioView(repo: Repository, dataSource: DataSource): P
   if (manualDebts.length) {
     const total = Math.round(manualDebts.reduce((a, d) => a + d.amount, 0) * 100) / 100;
     summary.manualLiabilities = { count: manualDebts.length, total };
+  }
+  if (summary.totalCurrentValue !== null) {
+    const owed = Math.round(((summary.liabilities?.value ?? 0) + (summary.manualLiabilities?.total ?? 0)) * 100) / 100;
+    summary.netWorth = {
+      value: Math.round((summary.totalCurrentValue - owed) * 100) / 100,
+      source: 'paisatrack',
+      assets: summary.totalCurrentValue,
+      liabilities: owed,
+    };
   }
   if (manualHoldings.length) {
     summary.manual = {

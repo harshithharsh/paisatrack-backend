@@ -1,0 +1,175 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import { z } from 'zod';
+import { logger } from '../logger.js';
+import type { DataSource } from '../domain/types.js';
+import type { Repository } from '../repositories/types.js';
+import { AttachmentError, claudeContent, geminiParts, readAttachments, withoutFileData, type ReadAttachment } from '../services/attachments.js';
+import { BRIEF_KEY, BriefError, briefFacts, storedBrief, writeBrief, type Brief } from '../services/brief.js';
+import { anthropicCreate, runAssistant, type CreateMessage } from '../services/assistant.js';
+import { GeminiError, runGemini, type GeminiContent } from '../services/gemini.js';
+import type { BudgetRouter } from './budget.js';
+import type { SecretBox } from '../security/crypto.js';
+import { geminiProblem, readAssistantSettings } from './settings.js';
+
+/** Files sent with the newest message: name and base64 bytes. Checked and converted on the server. */
+const attachments = z.array(z.object({ name: z.string().trim().min(1).max(200), data: z.string().min(1) })).max(10).optional();
+
+const claudeChat = z.object({
+  attachments,
+  // The conversation so far, exactly as the last reply returned it, plus the new user message at the end.
+  messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.union([z.string(), z.array(z.any())]) })).min(1).max(400),
+});
+const geminiChat = z.object({
+  attachments,
+  messages: z.array(z.object({ role: z.enum(['user', 'model']), parts: z.array(z.record(z.any())).min(1) })).min(1).max(400),
+});
+
+type Handler = (req: Request, res: Response) => Promise<unknown>;
+const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
+
+/** The in-app assistant: records transactions and answers budget questions through Claude. */
+export function assistantRouter({ repo, budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box }: {
+  repo: Repository;
+  budget: BudgetRouter;
+  dataSource: DataSource;
+  createClient?: (apiKey: string) => CreateMessage;
+  geminiFetch?: typeof fetch;
+  env?: NodeJS.ProcessEnv;
+  today?: () => Date;
+  /** Decrypts the saved API keys. */
+  box?: SecretBox;
+}): Router {
+  const r = Router();
+  const fail = (res: Response, status: number, code: string, message: string) => {
+    res.locals.logged = { error: code === 'rate_limited' || code === 'assistant_error' ? `${code}: ${message.slice(0, 300)}` : code };
+    return res.status(status).json({ error: { code, message } });
+  };
+
+  const claudeFailure = (res: Response, err: unknown) => {
+    if (err instanceof Anthropic.AuthenticationError) return fail(res, 400, 'bad_api_key', 'Anthropic didn’t accept the API key. Check it in Settings.');
+    if (err instanceof Anthropic.PermissionDeniedError) return fail(res, 400, 'bad_api_key', 'That API key isn’t allowed to use this model. Check it in Settings.');
+    if (err instanceof Anthropic.RateLimitError) return fail(res, 429, 'rate_limited', 'Too many requests right now. Try again in a minute.');
+    if (err instanceof Anthropic.BadRequestError) return fail(res, 400, 'assistant_error', `Rupa couldn’t handle that: ${err.message}`);
+    if (err instanceof Anthropic.APIConnectionError) return fail(res, 502, 'unreachable', 'Couldn’t reach Anthropic. Check your internet connection.');
+    if (err instanceof Anthropic.APIError) return fail(res, 502, 'assistant_error', 'Rupa is unavailable right now. Try again shortly.');
+    throw err;
+  };
+
+  r.post('/chat', wrap(async (req, res) => {
+    const settings = await readAssistantSettings(repo, env, box);
+    // One line per message: which provider and model, how long, and the outcome. Never the text or the key.
+    const started = Date.now();
+    const model = settings.provider === 'gemini' ? settings.gemini.model : settings.model;
+    logger.info('assistant message received', { provider: settings.provider, model });
+    res.on('finish', () => {
+      const body = res.locals.logged as { changes?: number; error?: string } | undefined;
+      logger.info('assistant message done', { provider: settings.provider, model, status: res.statusCode, ms: Date.now() - started, ...body });
+    });
+    // The conversation belongs to the provider that wrote it; after switching provider, start a new chat.
+    const sentFor = (req.body as { provider?: unknown } | undefined)?.provider;
+    if (sentFor !== undefined && sentFor !== settings.provider) {
+      return fail(res, 409, 'provider_changed', 'Rupa was switched to another provider in Settings. Start a new chat.');
+    }
+
+    // Files are checked here, before anything is sent to the provider; a blocked file stops the whole message.
+    const filesFor = (list: { name: string; data: string }[] | undefined): ReadAttachment[] | Response => {
+      try {
+        return readAttachments(list ?? []);
+      } catch (err) {
+        if (err instanceof AttachmentError) return fail(res, 400, 'unsupported_file', err.message);
+        throw err;
+      }
+    };
+    const textOf = (v: unknown) => (typeof v === 'string' ? v : '');
+    const overview = () => briefFacts(repo, dataSource, budget, today());
+
+    if (settings.provider === 'gemini') {
+      const parsed = geminiChat.safeParse(req.body);
+      if (!parsed.success) return fail(res, 400, 'invalid', 'Send the conversation as a list of messages');
+      const history = parsed.data.messages as GeminiContent[];
+      if (history[history.length - 1].role !== 'user') return fail(res, 400, 'invalid', 'The last message must be yours');
+      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Add your Gemini API key in Settings to use Rupa.');
+      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Pick a Gemini model in Settings.');
+      const files = filesFor(parsed.data.attachments);
+      if (!Array.isArray(files)) return files;
+      if (files.length) {
+        const last = history[history.length - 1];
+        history[history.length - 1] = { role: 'user', parts: geminiParts(last.parts.map((p) => textOf(p.text)).join('\n').trim(), files) };
+      }
+      try {
+        const result = await runGemini({
+          fetchFn: geminiFetch, apiKey: settings.gemini.apiKey, model: settings.gemini.model, notes: settings.notes, repo, budget, history, today: today(), overview,
+        });
+        res.locals.logged = { changes: result.changes.length };
+        return res.json({ provider: 'gemini', ...result, messages: withoutFileData(result.messages) });
+      } catch (err) {
+        if (!(err instanceof GeminiError)) throw err;
+        const p = geminiProblem(err);
+        return fail(res, p.status, p.code, p.message);
+      }
+    }
+
+    const parsed = claudeChat.safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'invalid', 'Send the conversation as a list of messages');
+    const history = parsed.data.messages as Anthropic.Beta.BetaMessageParam[];
+    if (history[history.length - 1].role !== 'user') return fail(res, 400, 'invalid', 'The last message must be yours');
+    if (!settings.apiKey) return fail(res, 409, 'no_api_key', 'Add your Anthropic API key in Settings to use Rupa.');
+    const files = filesFor(parsed.data.attachments);
+    if (!Array.isArray(files)) return files;
+    if (files.length) {
+      const last = history[history.length - 1];
+      const typed = typeof last.content === 'string' ? last.content : (last.content ?? []).map((b) => textOf((b as { text?: unknown }).text)).join('\n').trim();
+      history[history.length - 1] = { role: 'user', content: claudeContent(typed, files) as unknown as Anthropic.Beta.BetaContentBlockParam[] };
+    }
+
+    try {
+      const result = await runAssistant({
+        create: createClient(settings.apiKey), model: settings.model, notes: settings.notes, repo, budget, history, today: today(), overview,
+      });
+      res.locals.logged = { changes: result.changes.length };
+      res.json({ provider: 'anthropic', ...result, messages: withoutFileData(result.messages) });
+    } catch (err) {
+      return claudeFailure(res, err);
+    }
+  }));
+
+  // The dashboard brief. GET returns the last one written; POST writes a new one (one model request) and keeps it.
+  r.get('/brief', wrap(async (_req, res) => res.json({ brief: await storedBrief(repo) })));
+
+  r.post('/brief', wrap(async (_req, res) => {
+    const settings = await readAssistantSettings(repo, env, box);
+    const started = Date.now();
+    const model = settings.provider === 'gemini' ? settings.gemini.model : settings.model;
+    res.on('finish', () => {
+      const body = res.locals.logged as { error?: string } | undefined;
+      logger.info('assistant brief done', { provider: settings.provider, model, status: res.statusCode, ms: Date.now() - started, ...body });
+    });
+    if (settings.provider === 'gemini') {
+      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Add your Gemini API key in Settings to get the brief.');
+      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Pick a Gemini model in Settings.');
+    } else if (!settings.apiKey) {
+      return fail(res, 409, 'no_api_key', 'Add your Anthropic API key in Settings to get the brief.');
+    }
+    const facts = await briefFacts(repo, dataSource, budget, today());
+    if (!facts) return fail(res, 409, 'no_data', 'There is nothing to brief yet. Sync INDmoney or add an investment first.');
+    logger.info('assistant brief asked', { provider: settings.provider, model, figuresMs: Date.now() - started });
+    try {
+      const written = settings.provider === 'gemini'
+        ? await writeBrief(facts, settings.notes, { provider: 'gemini', fetchFn: geminiFetch, apiKey: settings.gemini.apiKey!, model: settings.gemini.model! })
+        : await writeBrief(facts, settings.notes, { provider: 'anthropic', create: createClient(settings.apiKey!), model: settings.model });
+      const brief: Brief = { ...written, generatedAt: today().toISOString(), provider: settings.provider, model: model! };
+      await repo.setSecret(BRIEF_KEY, JSON.stringify(brief));
+      res.json({ brief });
+    } catch (err) {
+      if (err instanceof BriefError) return fail(res, 502, 'assistant_error', err.message);
+      if (err instanceof GeminiError) {
+        const p = geminiProblem(err);
+        return fail(res, p.status, p.code, p.message);
+      }
+      return claudeFailure(res, err);
+    }
+  }));
+
+  return r;
+}

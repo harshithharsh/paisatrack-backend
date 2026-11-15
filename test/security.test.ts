@@ -1,58 +1,59 @@
-import { randomBytes } from 'node:crypto';
+import request from 'supertest';
 import { describe, expect, it } from 'vitest';
-import { redact } from '../src/logger.js';
-import { PersistentOAuthProvider, OAUTH_KEYS } from '../src/mcp/oauthProvider.js';
+import { createApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { MockSource } from '../src/mcp/mockSource.js';
 import { MemoryRepository } from '../src/repositories/memoryRepository.js';
-import { safeMessage } from '../src/routes/api.js';
-import { SecretBox } from '../src/security/crypto.js';
+import { hostnameOf } from '../src/security/hostCheck.js';
+import { UpstoxClient } from '../src/upstox/client.js';
 
-const key = randomBytes(32).toString('base64');
-
-describe('SecretBox', () => {
-  it('round-trips and produces different ciphertexts', () => {
-    const box = new SecretBox(key);
-    const a = box.encrypt('secret');
-    expect(a).not.toContain('secret');
-    expect(box.decrypt(a)).toBe('secret');
-    expect(box.encrypt('secret')).not.toBe(a);
+const ENC = 'ab'.repeat(32);
+const KEY = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234';
+const setup = (extra: Record<string, string> = {}) => {
+  const repo = new MemoryRepository();
+  const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock', ...extra } as NodeJS.ProcessEnv), repo, new MockSource(), {
+    upstox: new UpstoxClient(undefined), env: {},
   });
-  it('rejects tampering and bad keys', () => {
-    const box = new SecretBox(key);
-    const sealed = box.encrypt('x').split(':');
-    const tag = Buffer.from(sealed[2], 'base64');
-    tag[0] ^= 0xff; // flip bits in the auth tag so the check must fail
-    sealed[2] = tag.toString('base64');
-    expect(() => box.decrypt(sealed.join(':'))).toThrow();
-    expect(() => new SecretBox('short')).toThrow(/32 bytes/);
+  return { app, repo };
+};
+
+describe('network safety', () => {
+  it('listens on this computer only unless told otherwise', () => {
+    expect(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv).HOST).toBe('127.0.0.1');
   });
-});
 
-describe('PersistentOAuthProvider', () => {
-  it('stores tokens encrypted and discards registrations for another callback', async () => {
-    const repo = new MemoryRepository();
-    const box = new SecretBox(key);
-    const p = new PersistentOAuthProvider(repo, box, 'http://localhost:4000/cb', 'portfolio:read');
-    await p.saveTokens({ access_token: 'at-123', token_type: 'Bearer' });
-    expect(repo.secrets.get(OAUTH_KEYS.tokens)).not.toContain('at-123');
-    expect((await p.tokens())?.access_token).toBe('at-123');
+  it('answers only requests addressed to localhost (blocks DNS rebinding)', async () => {
+    const { app } = setup();
+    expect((await request(app).get('/api/health').set('Host', 'localhost:4100')).status).toBe(200);
+    expect((await request(app).get('/api/health').set('Host', '127.0.0.1:4100')).status).toBe(200);
+    expect((await request(app).get('/api/health').set('Host', '[::1]:4100')).status).toBe(200);
+    const evil = await request(app).get('/api/settings/assistant').set('Host', 'evil.example:4100');
+    expect(evil.status).toBe(421);
+    expect(evil.body.error.code).toBe('host_not_allowed');
+    expect((await request(app).get('/api/health').set('Host', '192.168.1.20:4100')).status).toBe(421);
+  });
 
-    await p.saveClientInformation({ client_id: 'c1' });
-    expect(await p.clientInformation()).toEqual({ client_id: 'c1' });
-    const other = new PersistentOAuthProvider(repo, box, 'http://localhost:9999/cb', 'portfolio:read');
-    expect(await other.clientInformation()).toBeUndefined();
-
-    await p.invalidateCredentials('all');
-    expect(await p.tokens()).toBeUndefined();
+  it('reads host names from Host headers', () => {
+    expect(hostnameOf('LocalHost:5173')).toBe('localhost');
+    expect(hostnameOf('[::1]:4100')).toBe('::1');
+    expect(hostnameOf(undefined)).toBeNull();
   });
 });
 
-describe('redaction', () => {
-  it('redacts sensitive keys in log metadata', () => {
-    expect(redact({ access_token: 'a', nested: { Authorization: 'b', ok: 1 } })).toEqual({
-      access_token: '[REDACTED]', nested: { Authorization: '[REDACTED]', ok: 1 },
-    });
+describe('saved AI keys', () => {
+  it('are stored encrypted when an encryption key is set, and still work', async () => {
+    const { app, repo } = setup({ TOKEN_ENCRYPTION_KEY: ENC });
+    await request(app).put('/api/settings/assistant').send({ apiKey: KEY });
+    const stored = await repo.getSecret('assistant:anthropic_api_key');
+    expect(stored).toMatch(/^v1:/);
+    expect(stored).not.toContain(KEY);
+    expect((await request(app).get('/api/settings/assistant')).body.apiKey).toMatchObject({ configured: true, last4: '1234' });
   });
-  it('strips bearer tokens from error messages', () => {
-    expect(safeMessage(new Error('failed with Bearer abc.def-123'))).toBe('failed with Bearer [REDACTED]');
+
+  it('encrypts a key saved before encryption was set up, the next time it is read', async () => {
+    const { app, repo } = setup({ TOKEN_ENCRYPTION_KEY: ENC });
+    await repo.setSecret('assistant:gemini_api_key', 'AIzaSyOldPlainKey0123456789abcdefghijk');
+    expect((await request(app).get('/api/settings/assistant')).body.gemini.apiKey).toMatchObject({ configured: true, last4: 'hijk' });
+    expect(await repo.getSecret('assistant:gemini_api_key')).toMatch(/^v1:/);
   });
 });

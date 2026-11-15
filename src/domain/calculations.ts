@@ -13,7 +13,7 @@ export function computeReturnPct(profitLoss: number | null, invested: number | n
 const isInr = (h: Holding) => h.currency === 'INR';
 
 /** Physical assets left out of "financial assets" figures (same rule as the dashboard switches). */
-export const PHYSICAL_ASSET_TYPES = new Set(['Real Estate', 'Vehicles']);
+export const PHYSICAL_ASSET_TYPES = new Set(['Real Estate', 'Vehicles', 'Watches']);
 
 /** Value, cost and absolute return over the INR holdings given; cost-based figures cover only holdings with a cost. */
 export function computeTotals(holdings: Holding[]): FinancialTotals {

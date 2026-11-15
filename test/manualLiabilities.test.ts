@@ -73,3 +73,23 @@ describe('manual liabilities', () => {
     expect(l).toMatchObject({ available: true, total: 320000, loansTotal: 320000, reportedTotal: null, manualTotal: 320000 });
   });
 });
+
+describe('loan status', () => {
+  it('starts Active, keeps the status you set, and validates it', async () => {
+    const { app } = setup();
+    const m = (await request(app).post('/api/liabilities/manual').send({ name: 'Loan from Ancy', kind: 'loan', lender: null, amount: 35000, dueDate: null })).body;
+    const card = (await request(app).post('/api/liabilities/manual').send({ name: 'Card', kind: 'credit_card', lender: null, amount: 500, dueDate: null })).body;
+    let items = (await request(app).get('/api/portfolio/liabilities')).body.items;
+    const loan = items.find((i: { manualId: number }) => i.manualId === m.id);
+    expect(loan).toMatchObject({ status: 'active', statusKey: `manual:${m.id}` });
+    expect(items.find((i: { manualId: number }) => i.manualId === card.id).status).toBeUndefined();
+
+    expect((await request(app).put('/api/liabilities/status').send({ key: loan.statusKey, status: 'paused' })).status).toBe(400);
+    await request(app).put('/api/liabilities/status').send({ key: loan.statusKey, status: 'closing_soon' });
+    items = (await request(app).get('/api/portfolio/liabilities')).body.items;
+    expect(items.find((i: { manualId: number }) => i.manualId === m.id).status).toBe('closing_soon');
+    await request(app).put('/api/liabilities/status').send({ key: loan.statusKey, status: 'active' });
+    items = (await request(app).get('/api/portfolio/liabilities')).body.items;
+    expect(items.find((i: { manualId: number }) => i.manualId === m.id).status).toBe('active');
+  });
+});

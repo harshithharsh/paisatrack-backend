@@ -5,7 +5,19 @@ import { AuthorizationRequiredError, NotConfiguredError, type PortfolioSource } 
 import type { Repository } from '../repositories/types.js';
 import { UpstoxError, type UpstoxClient } from '../upstox/client.js';
 import { manualToLiability } from '../domain/manualLiabilities.js';
-import { portfolioView } from '../services/portfolioView.js';
+import { hiddenHoldings, portfolioView, renameAssetType, setHiddenHoldings } from '../services/portfolioView.js';
+import { LOAN_STATUSES, statusKey, type Liability, type LoanStatus } from '../domain/types.js';
+
+const STATUS_KEY = 'liabilities:status';
+async function loanStatuses(repo: Repository): Promise<Record<string, LoanStatus>> {
+  try {
+    const v = JSON.parse((await repo.getSecret(STATUS_KEY)) ?? '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+import { z } from 'zod';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
 export interface ApiDeps {
@@ -49,6 +61,35 @@ export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Rout
     res.json({ available: true, dataSource: source.dataSource, asOf: view.snapshot?.capturedAt ?? null, holdings: view.holdings });
   }));
 
+  /** Synced holdings PaisaTrack leaves out (they stay in INDmoney). Add or remove by name and account. */
+  const hiddenSchema = z.object({ name: z.string().trim().min(1).max(200), broker: z.string().trim().max(120).nullable().default(null) });
+  r.get('/portfolio/hidden', wrap(async (_req, res) => res.json({ hidden: await hiddenHoldings(repo) })));
+  r.post('/portfolio/hidden', wrap(async (req, res) => {
+    const parsed = hiddenSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: 'Give the holding name (and its account)' } });
+    const list = await hiddenHoldings(repo);
+    const key = (x: { name: string; broker: string | null }) => `${x.name.toLowerCase()}|${(x.broker ?? '').toLowerCase()}`;
+    if (!list.some((x) => key(x) === key(parsed.data))) list.push(parsed.data);
+    await setHiddenHoldings(repo, list);
+    res.json({ hidden: list });
+  }));
+  r.delete('/portfolio/hidden', wrap(async (req, res) => {
+    const parsed = hiddenSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: 'Give the holding name (and its account)' } });
+    const key = (x: { name: string; broker: string | null }) => `${x.name.toLowerCase()}|${(x.broker ?? '').toLowerCase()}`;
+    const list = (await hiddenHoldings(repo)).filter((x) => key(x) !== key(parsed.data));
+    await setHiddenHoldings(repo, list);
+    res.json({ hidden: list });
+  }));
+
+  /** Renames an asset class, or merges it into another existing one. */
+  r.post('/portfolio/asset-types/rename', wrap(async (req, res) => {
+    const parsed = z.object({ from: z.string().trim().min(1).max(60), to: z.string().trim().min(1, 'Give the class a name').max(60) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: parsed.error.issues[0]?.message ?? 'Give the class a name' } });
+    if (parsed.data.from === parsed.data.to) return res.json({ ok: true, manual: 0 });
+    res.json({ ok: true, ...(await renameAssetType(repo, parsed.data.from, parsed.data.to)) });
+  }));
+
   r.get('/portfolio/allocation', wrap(async (_req, res) => {
     const view = await portfolioView(repo, source.dataSource);
     if (!view.available) return res.json({ available: false, reason: NO_DATA_REASON, dataSource: source.dataSource, allocation: [] });
@@ -77,6 +118,8 @@ export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Rout
       });
     }
     const add = (a: number | null | undefined, b: number) => (a == null ? (b ? b : null) : Math.round((a + b) * 100) / 100);
+    const statuses = await loanStatuses(repo);
+    const withStatus = (l: Liability) => (l.kind === 'loan' ? { ...l, status: statuses[statusKey(l)] ?? 'active', statusKey: statusKey(l) } : l);
     const sumKind = (k: string) => manual.filter((m) => m.kind === k).reduce((x, m) => x + (m.amount ?? 0), 0);
     const manualTotal = Math.round(manual.reduce((x, m) => x + (m.amount ?? 0), 0) * 100) / 100;
     res.json({
@@ -93,8 +136,19 @@ export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Rout
       reportedTotal: reported?.total ?? null,
       reportedItemsTotal: reported?.itemsTotal ?? null,
       manualTotal,
-      items: [...(reported?.items ?? []), ...manual],
+      items: [...(reported?.items ?? []), ...manual].map(withStatus),
     });
+  }));
+
+  /** Sets your status for one loan (key from GET /portfolio/liabilities: statusKey). */
+  r.put('/liabilities/status', wrap(async (req, res) => {
+    const parsed = z.object({ key: z.string().min(3).max(300), status: z.enum(LOAN_STATUSES) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: 'Pick Active, Closing soon, Closed or Overdue' } });
+    const all = await loanStatuses(repo);
+    if (parsed.data.status === 'active') delete all[parsed.data.key];
+    else all[parsed.data.key] = parsed.data.status;
+    await repo.setSecret(STATUS_KEY, JSON.stringify(all));
+    res.json({ key: parsed.data.key, status: parsed.data.status });
   }));
 
   r.get('/portfolio/performance', wrap(async (_req, res) => {
@@ -196,16 +250,39 @@ export function apiRouter({ config, repo, source, sync, upstox }: ApiDeps): Rout
   }));
 
   r.get('/connections/upstox', wrap(async (_req, res) => {
-    const lastOk = await repo.lastSuccessfulSync(source.dataSource);
+    const [lastOk, snapshot] = await Promise.all([repo.lastSuccessfulSync(source.dataSource), repo.latestUpstoxSnapshot()]);
     const last = lastOk?.report?.upstox ?? null;
     res.json({
       provider: 'Upstox',
       configured: upstox.configured,
       tokenExpiresAt: upstox.expiresAt,
-      status: !upstox.configured ? 'not_configured' : last?.status === 'ok' ? 'connected' : last?.status === 'error' ? 'error' : 'configured',
-      lastSync: last && lastOk ? { at: lastOk.finishedAt, ...last } : null,
+      // synced: a copy is stored and syncs use it; Upstox itself is only called by "Sync once".
+      status: snapshot ? 'synced' : upstox.configured ? 'configured' : 'not_configured',
+      snapshot: snapshot ? { fetchedAt: snapshot.fetchedAt, holdings: snapshot.rows.length } : null,
+      lastSync: last && lastOk && last.status === 'ok' ? { at: lastOk.finishedAt, ...last } : null,
       endpoint: 'GET /v2/portfolio/long-term-holdings',
     });
+  }));
+
+  /** Fetches Upstox holdings once and stores them; then refreshes so the stored cost is applied straight away. */
+  r.post('/connections/upstox/sync-once', wrap(async (_req, res) => {
+    let rows;
+    try {
+      rows = await upstox.longTermHoldings();
+    } catch (err) {
+      const kind = err instanceof UpstoxError ? err.kind : 'upstream';
+      return res.status(kind === 'not_configured' ? 400 : kind === 'unauthorized' ? 401 : kind === 'forbidden' ? 403 : 502).json({
+        ok: false, error: { code: kind, message: safeMessage(err) },
+      });
+    }
+    const saved = await repo.saveUpstoxSnapshot(rows);
+    let refreshed = false;
+    try {
+      refreshed = (await sync.refresh()).status !== 'failed';
+    } catch (err) {
+      if (!(err instanceof SyncInProgressError)) throw err;
+    }
+    res.json({ ok: true, holdings: rows.length, fetchedAt: saved.fetchedAt, refreshed });
   }));
 
   r.post('/connections/upstox/test', wrap(async (_req, res) => {

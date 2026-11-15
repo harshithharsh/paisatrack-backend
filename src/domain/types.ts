@@ -49,7 +49,11 @@ export interface PortfolioSummary {
     excludedOtherCurrency: number;
   };
   /** Only when INDmoney itself reports it; never computed from investments alone. */
-  netWorth: { value: number; source: 'reported_by_indmoney' } | null;
+  /**
+   * PaisaTrack's net worth: every valued holding (INDmoney, Upstox, manual) minus every liability (INDmoney's and
+   * your own). computeSummary alone fills INDmoney's figure; portfolioView replaces it with this calculation.
+   */
+  netWorth: { value: number; source: 'reported_by_indmoney' | 'paisatrack'; assets?: number; liabilities?: number } | null;
   /** Same figures for financial assets only (real estate and vehicles excluded). */
   financial?: FinancialTotals | null;
   /** Sum of reported one-day changes, over the holdings that report one (see dayChangeCoverage). */
@@ -76,7 +80,15 @@ export interface Liability {
   /** 'manual' for debts the user added; absent means INDmoney reported it. */
   source?: 'manual';
   manualId?: number;
+  /** Your own label for a loan (set on the Liabilities page); 'active' until you change it. */
+  status?: LoanStatus;
 }
+
+export const LOAN_STATUSES = ['active', 'closing_soon', 'closed', 'overdue'] as const;
+export type LoanStatus = (typeof LOAN_STATUSES)[number];
+/** Stable key for a liability's status: survives syncs (INDmoney rows) and edits (your own, by id). */
+export const statusKey = (l: Pick<Liability, 'kind' | 'name' | 'source' | 'manualId'>) =>
+  l.source === 'manual' ? `manual:${l.manualId}` : `indmoney:${l.kind}:${l.name.trim().toLowerCase()}`;
 
 /** Liabilities exactly as INDmoney reports them in networth_snapshot; never estimated. */
 export interface LiabilitiesReport {
@@ -96,12 +108,17 @@ export interface AllocationSlice {
   holdingsCount: number;
 }
 
-/** Outcome of the optional Upstox fetch during a sync. */
+/** How the stored Upstox copy was used during a sync. */
 export interface UpstoxSyncResult {
-  status: 'ok' | 'error' | 'not_configured';
+  /** ok: a stored copy was applied; not_synced: no copy stored yet. ('error' / 'not_configured' are from older syncs.) */
+  status: 'ok' | 'not_synced' | 'error' | 'not_configured';
+  /** Holdings in the stored copy. */
   holdings: number;
-  /** INDmoney rows for Upstox that the Upstox data replaced. */
+  /** INDmoney Upstox rows that got their cost from the stored copy. */
   replaced: number;
+  /** Stored holdings INDmoney doesn't report, added from the copy (values as of the copy). */
+  added?: number;
+  snapshotAt?: string | null;
   error: string | null;
 }
 

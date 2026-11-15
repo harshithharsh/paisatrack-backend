@@ -53,6 +53,20 @@ INDmoney gets no purchase cost for stocks held at Upstox. With an Upstox **analy
 - **IPv4 only:** `api.upstox.com` also has IPv6 addresses and Node prefers IPv6, which would come from a different, non-whitelisted address. Upstox requests always go over IPv4, so whitelist this machine's public **IPv4** address. Upstox reports an IP block as HTTP 401 with `UDAPI1221`; the app shows it as an IP problem, not a bad token.
 - The token stays in `.env`. It is never returned by the API or logged; only its expiry date (read from the token) is shown.
 
+## Assistant (optional)
+
+A floating chat button on every page talks to Claude, which records transactions and answers budget
+questions through a fixed set of tools (read the month's budget and transactions, add / edit / delete a
+transaction, set an account balance, add a budget line). Every change it makes is listed in the chat with an
+Undo button; deletes are confirmed in the chat first.
+
+- Add your own Anthropic API key in **Settings** (stored write-only in this app's `oauth_secrets` table; the API
+  only ever returns its last 4 characters). `ANTHROPIC_API_KEY` in `.env` works too; a key saved in Settings wins.
+- Pick the model in Settings (Claude Opus 5.5 by default; Sonnet 5.5 and Haiku 5.5 cost less).
+- "Notes for the assistant" in Settings (who people are, which payee goes where) is sent with every message.
+- Nothing is sent to Anthropic until a key is set and you send a message; then the budget figures the tools read
+  are part of the request. Usage is billed to your Anthropic account.
+
 ## Financial rules
 
 - **Profit/Loss** = Current value − Invested, only when both are present.
@@ -67,12 +81,15 @@ INDmoney gets no purchase cost for stocks held at Upstox. With an Upstox **analy
 - **Goals** are set in this app and stored in Postgres, because INDmoney's MCP server has no goals tool. A goal's current amount is the summed current value of the INDmoney asset types and/or specific holdings you pick (for example one mutual fund). Each holding counts once, even if it matches both a chosen asset type and a tag. A tagged holding that disappears from a later sync counts as ₹0 and is flagged. The monthly amount needed is the remaining amount ÷ whole calendar months left, assuming no investment returns. If an asset type counts toward more than one goal, a warning says its full value counts in each.
 - **Goal status:** each goal records its starting amount and date. *On track* means the current amount is at or above a straight line from that start to the target on the target date (with 0.5% of target as tolerance); otherwise it is *Behind*, with the shortfall shown. *Achieved* and *Past target date* take priority. Changing a goal's asset types restarts its pace from today.
 - **Switching goals on/off:** each goal has an on/off switch. A goal switched off is *Paused*: it stays on the Goals page with its saved amount, but it leaves the Dashboard, has no pace or monthly target, and is skipped in overlap warnings.
+- **Pay-off goals** clear loans and cards instead of building up assets. Link INDmoney debts (`indmoney:<kind>:<name>`) or manual ones (`manual:<id>`); the target is what they owe when the goal starts, and progress is that minus what they owe now (never below ₹0, and a debt that disappears counts as cleared). Linked Budget lines (usually under Debt Repayment) show the planned monthly payment against the monthly amount needed, and what was recorded this month.
 - **Closing goals:** an *Achieved* goal can be closed. That freezes its final amount, takes it off the Dashboard and moves it to "Closed goals", where it can be reopened.
 - **Day change** comes from INDmoney's `one_day_change` (INR) per holding. The summary sums it over the holdings that report it and gives the % against yesterday's value of those holdings (today's value − change). Asset-type total rows have no day change.
 - **Absolute return** is P/L ÷ invested since purchase, not per year (INDmoney sends no buy dates). The summary also reports `financial` totals that leave out real estate and vehicles; the dashboard leads with that figure because a single property can dominate the all-assets return.
 - **Manual liabilities** (Liabilities page → *Add liability*): loans, card dues or other debts INDmoney doesn't track. They're added to the Liabilities totals, the Loans / Credit cards tables (marked *Manual*) and the Dashboard liabilities figure. INDmoney's reported figures are left as they are.
+- **Budget:** the plan comes from your budget spreadsheet (sheet *Monthly Budget*: an *INCOME* block whose rows each become an income category of their own, then numbered sections like *1. Savings & Investments* with a *Monthly* column; *Subtotal* rows are skipped and formula results are used). Re-importing matches categories and lines by name. In the categories the file names, lines no longer in it are removed and their transactions stay in the category; categories that aren't in the file (for example ones added in the app) are never removed. Spending is tracked as transactions against a category (and optionally a line); a category is over budget once its transactions pass its planned total. Each transaction can name the account it used. The accounts are your own list: it starts from INDmoney's bank accounts and cards, manual cards and Cash, and after that syncs never change it. Each account has a balance you type yourself (money in a bank or cash account, or what a card owes); INDmoney's figure for the same account is returned beside it as `reference` and never changes your balance. Transactions and accounts can be in dollars: a dollar transaction keeps its dollar amount and the rate used (`currency: 'USD', foreignAmount, fxRate`) and its `amount` is the rupee value, so totals stay in INR; a dollar account keeps its balance in dollars and returns `balanceInr` at today's rate. The rate comes from open.er-api.com (only the currency pair is requested), cached for 6 hours, with the last good rate kept if a refresh fails. INDmoney exposes balances and card dues but no transactions, so transactions are entered by hand; the app never infers spending from balance changes.
+- **Rewards** (hotel, airline and card points) are tracked for their points, estimated ₹ value and expiry, with a history of what was earned and used. They are never counted in cash, net available or net worth, because their value depends on how they're redeemed.
 - **Net worth** is shown only when INDmoney reports it in `networth_snapshot`. It is never calculated from investments alone.
-- **Performance chart:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, labelled as such. It appears after two or more syncs.
+- **Portfolio value over time:** INDmoney has no history tool, so the chart uses this app's own sync snapshots in Postgres, one point per day (the last sync of the day), for all assets or financial assets only (real estate and vehicles excluded), with 1M–Max ranges. While the server runs it refreshes automatically once the last successful sync is older than `AUTO_REFRESH_HOURS` (default 24; 0 turns it off), so there is a point every day.
 
 ## Setup
 
@@ -116,8 +133,22 @@ Then start [paisatrack-frontend](https://github.com/harshithharsh/paisatrack-fro
 | PUT/DELETE | `/api/investments/manual/:id` | Update or delete a manual investment |
 | GET/POST | `/api/liabilities/manual` | List or add a manual liability `{ name, kind: loan\|credit_card\|other, lender?, amount, dueDate? }` |
 | PUT/DELETE | `/api/liabilities/manual/:id` | Update or delete a manual liability |
+| GET | `/api/budget?month=YYYY-MM` | Budget plan with that month's transactions, totals per line and category, accounts, and savings-account change |
+| GET | `/api/budget/fx` | Today's USD → INR rate `{ usdInr, asOf }` (cached for 6 hours) |
+| POST | `/api/budget/accounts` | Add an account `{ kind: bank\|credit_card\|cash\|other, name, balance? }` (409 on a duplicate) |
+| PUT/DELETE | `/api/budget/accounts/:id` | Update an account's name, type or your balance (a rename carries to its transactions), or remove it |
+| POST | `/api/budget/transactions` | Record a transaction `{ date, amount, categoryId, itemId?, account?: { kind: bank\|credit_card\|cash\|other, name }, description? }` |
+| PUT/DELETE | `/api/budget/transactions/:id` | Update or delete a transaction |
+| POST | `/api/budget/categories` | Add a category `{ name, kind: income\|expense }` (409 on a duplicate name) |
+| PUT/DELETE | `/api/budget/categories/:id` | Rename a category, or delete it with its lines and transactions |
+| POST | `/api/budget/items` | Add a plan line `{ categoryId, name, planned, note? }` (409 on a duplicate name) |
+| PUT/DELETE | `/api/budget/items/:id` | Update or delete a plan line |
+| POST | `/api/budget/import` | Replace the plan from an .xlsx `{ file: base64 }` (up to 5 MB) |
+| GET/POST | `/api/rewards` | List or add a reward program `{ name, points, value?, expiresOn? }` (409 on a duplicate name) |
+| PUT/DELETE | `/api/rewards/:id` | Update a program (a change in points is logged as an adjustment) or remove it |
+| POST | `/api/rewards/:id/entries` | Earn (+) or use (−) points `{ date, points, note?, expiresOn? }`; the ₹ value moves at the current value per point |
 | GET | `/api/goals` | Your goals with progress from the latest sync, plus available asset types |
-| POST | `/api/goals` | Create a goal `{ name, targetAmount, targetDate, assetTypes, holdings: [{ key, name, assetType }] }` |
+| POST | `/api/goals` | Create a saving goal `{ name, kind: 'save', targetAmount, targetDate, assetTypes, holdings: [{ key, name, assetType }] }`, or a pay-off goal `{ name, kind: 'payoff', targetDate, liabilities: [{ key, name, kind }], budgetItemIds? }` |
 | PUT | `/api/goals/:id` | Update a goal |
 | DELETE | `/api/goals/:id` | Delete a goal |
 | POST | `/api/goals/:id/close` | Close an achieved goal (409 if not achieved) |
