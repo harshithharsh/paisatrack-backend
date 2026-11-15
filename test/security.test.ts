@@ -44,7 +44,7 @@ describe('saved AI keys', () => {
   it('are stored encrypted when an encryption key is set, and still work', async () => {
     const { app, repo } = setup({ TOKEN_ENCRYPTION_KEY: ENC });
     await request(app).put('/api/settings/assistant').send({ apiKey: KEY });
-    const stored = await repo.getSecret('assistant:anthropic_api_key');
+    const stored = await repo.forUser(1).getSetting('assistant:anthropic_api_key');
     expect(stored).toMatch(/^v1:/);
     expect(stored).not.toContain(KEY);
     expect((await request(app).get('/api/settings/assistant')).body.apiKey).toMatchObject({ configured: true, last4: '1234' });
@@ -52,8 +52,8 @@ describe('saved AI keys', () => {
 
   it('encrypts a key saved before encryption was set up, the next time it is read', async () => {
     const { app, repo } = setup({ TOKEN_ENCRYPTION_KEY: ENC });
-    await repo.setSecret('assistant:gemini_api_key', 'AIzaSyOldPlainKey0123456789abcdefghijk');
+    await repo.forUser(1).setSetting('assistant:gemini_api_key', 'AIzaSyOldPlainKey0123456789abcdefghijk');
     expect((await request(app).get('/api/settings/assistant')).body.gemini.apiKey).toMatchObject({ configured: true, last4: 'hijk' });
-    expect(await repo.getSecret('assistant:gemini_api_key')).toMatch(/^v1:/);
+    expect(await repo.forUser(1).getSetting('assistant:gemini_api_key')).toMatch(/^v1:/);
   });
 });

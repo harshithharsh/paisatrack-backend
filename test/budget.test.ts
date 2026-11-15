@@ -260,7 +260,7 @@ describe('budget API', () => {
       id: name, assetName: name, assetType: 'Savings Accounts', symbol: null, broker: null, currency: 'INR', currencyAssumed: false,
       quantity: null, investedAmount: v, currentValue: v, profitLoss: 0, returnPct: 0,
     });
-    const snap = (at: string, a: number, b: number) => repo.saveSnapshot({
+    const snap = (at: string, a: number, b: number) => repo.forUser(1).saveSnapshot({
       syncRunId: 1, capturedAt: at, dataSource: 'mock', allocation: [], holdings: [sa('HDFC Bank', a), sa('SBI', b)],
       liabilities: { currency: 'INR', total: 5000, loansTotal: 0, creditCardsTotal: 5000, itemsTotal: 5000, items: [
         { id: 'c1', kind: 'credit_card', name: 'HDFC Regalia •• 1387', detail: null, amount: 5000, dueDate: '2026-11-05' },
@@ -271,8 +271,8 @@ describe('budget API', () => {
     });
     await snap('2026-09-30T10:00:00Z', 40000, 30000);
     await snap('2026-10-25T10:00:00Z', 48000, 31000);
-    await repo.createManualLiability({ name: 'Amex Gold', kind: 'credit_card', lender: null, amount: 1200, dueDate: null });
-    await repo.createManualLiability({ name: 'Car loan', kind: 'loan', lender: null, amount: 300000, dueDate: null });
+    await repo.forUser(1).createManualLiability({ name: 'Amex Gold', kind: 'credit_card', lender: null, amount: 1200, dueDate: null });
+    await repo.forUser(1).createManualLiability({ name: 'Car loan', kind: 'loan', lender: null, amount: 300000, dueDate: null });
 
     const b = (await request(app).get('/api/budget?month=2026-10')).body;
     expect(b.savings).toMatchObject({ latestTotal: 79000, startTotal: 70000, change: 9000 });
@@ -318,7 +318,7 @@ describe('budget API', () => {
       id: name, assetName: name, assetType: 'Savings Accounts', symbol: null, broker: null, currency: 'INR', currencyAssumed: false,
       quantity: null, investedAmount: v, currentValue: v, profitLoss: 0, returnPct: 0,
     });
-    await repo.saveSnapshot({
+    await repo.forUser(1).saveSnapshot({
       syncRunId: 2, capturedAt: '2026-10-26T10:00:00Z', dataSource: 'mock', allocation: [], liabilities: null, holdings: [sa('New Bank', 1)],
       summary: { currency: 'INR', holdingsCount: 1, totalCurrentValue: 1, totalInvested: null, totalProfitLoss: null, returnPct: null,
         coverage: { withCurrentValue: 1, withCostBasis: 0, excludedOtherCurrency: 0 }, netWorth: null, liabilities: null },

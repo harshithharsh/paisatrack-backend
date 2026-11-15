@@ -1,6 +1,7 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router } from 'express';
 import { z } from 'zod';
-import type { Repository } from '../repositories/types.js';
+import { OWNER_ID, type UserRepository } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 import type { SecretBox } from '../security/crypto.js';
 import { defaultGeminiModel, GeminiError, listGeminiModels } from '../services/gemini.js';
 
@@ -37,13 +38,13 @@ export interface AssistantSettings {
 }
 
 /** Saves an API key, encrypted when an encryption key is configured. */
-export async function saveApiKey(repo: Repository, key: string, value: string, box?: SecretBox) {
-  await repo.setSecret(key, box ? box.encrypt(value) : value);
+export async function saveApiKey(repo: UserRepository, key: string, value: string, box?: SecretBox) {
+  await repo.setSetting(key, box ? box.encrypt(value) : value);
 }
 
 /** Reads an API key. A key saved before encryption was set up is encrypted now, in place. */
-async function readApiKey(repo: Repository, key: string, box?: SecretBox): Promise<string | null> {
-  const stored = await repo.getSecret(key);
+async function readApiKey(repo: UserRepository, key: string, box?: SecretBox): Promise<string | null> {
+  const stored = await repo.getSetting(key);
   if (stored === null || !box) return stored;
   if (stored.startsWith('v1:')) {
     try {
@@ -56,18 +57,21 @@ async function readApiKey(repo: Repository, key: string, box?: SecretBox): Promi
   return stored;
 }
 
-/** A key typed in Settings wins; otherwise the backend's environment (ANTHROPIC_API_KEY / GEMINI_API_KEY). */
-export async function readAssistantSettings(repo: Repository, env: NodeJS.ProcessEnv = process.env, box?: SecretBox): Promise<AssistantSettings> {
+/**
+ * A key typed in Settings wins. The backend's own keys (ANTHROPIC_API_KEY / GEMINI_API_KEY in its environment) are the
+ * owner's: only the owner falls back to them, so other users never spend on the owner's key.
+ */
+export async function readAssistantSettings(repo: UserRepository, env: NodeJS.ProcessEnv = process.env, box?: SecretBox): Promise<AssistantSettings> {
   const [provider, stored, model, gStored, gModel, notes] = await Promise.all([
-    repo.getSecret(SETTING_KEYS.provider),
+    repo.getSetting(SETTING_KEYS.provider),
     readApiKey(repo, SETTING_KEYS.apiKey, box),
-    repo.getSecret(SETTING_KEYS.model),
+    repo.getSetting(SETTING_KEYS.model),
     readApiKey(repo, SETTING_KEYS.geminiApiKey, box),
-    repo.getSecret(SETTING_KEYS.geminiModel),
-    repo.getSecret(SETTING_KEYS.notes),
+    repo.getSetting(SETTING_KEYS.geminiModel),
+    repo.getSetting(SETTING_KEYS.notes),
   ]);
   const key = (saved: string | null, fromEnv: string | undefined) => {
-    const e = fromEnv?.trim() || null;
+    const e = (repo.userId === OWNER_ID && fromEnv?.trim()) || null;
     return { apiKey: saved ?? e, apiKeySource: (saved ? 'settings' : e ? 'environment' : null) as KeySource };
   };
   return {
@@ -90,8 +94,6 @@ const updateSchema = z.object({
   notes: z.string().max(5000, 'Keep the notes under 5,000 characters').optional(),
 });
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
 /** A Gemini error as a short message for the Settings page and the chat. */
 export function geminiProblem(err: GeminiError): { status: number; code: string; message: string } {
@@ -114,10 +116,10 @@ export function geminiProblem(err: GeminiError): { status: number; code: string;
 }
 
 /** Settings for the assistant. API keys are write-only: responses say only whether one is set and its last 4 characters. */
-export function settingsRouter(repo: Repository, env: NodeJS.ProcessEnv = process.env, fetchFn: typeof fetch = fetch, box?: SecretBox): Router {
+export function settingsRouter(env: NodeJS.ProcessEnv = process.env, fetchFn: typeof fetch = fetch, box?: SecretBox): Router {
   const r = Router();
   const keyView = (k: string | null, source: KeySource) => ({ configured: k !== null, source, last4: k ? k.slice(-4) : null });
-  const view = async () => {
+  const view = async (repo: UserRepository) => {
     const s = await readAssistantSettings(repo, env, box);
     return {
       provider: s.provider,
@@ -129,27 +131,27 @@ export function settingsRouter(repo: Repository, env: NodeJS.ProcessEnv = proces
     };
   };
 
-  r.get('/assistant', wrap(async (_req, res) => res.json(await view())));
+  r.get('/assistant', wrap(async (_req, res, repo) => res.json(await view(repo))));
 
-  r.put('/assistant', wrap(async (req, res) => {
+  r.put('/assistant', wrap(async (req, res, repo) => {
     const parsed = updateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: { code: 'invalid', message: parsed.error.issues[0]?.message ?? 'Invalid settings' } });
     }
     const { provider, apiKey, model, geminiApiKey, geminiModel, notes } = parsed.data;
-    if (provider !== undefined) await repo.setSecret(SETTING_KEYS.provider, provider);
-    if (apiKey === null) await repo.deleteSecrets([SETTING_KEYS.apiKey]);
+    if (provider !== undefined) await repo.setSetting(SETTING_KEYS.provider, provider);
+    if (apiKey === null) await repo.deleteSettings([SETTING_KEYS.apiKey]);
     else if (apiKey !== undefined) await saveApiKey(repo, SETTING_KEYS.apiKey, apiKey, box);
-    if (model !== undefined) await repo.setSecret(SETTING_KEYS.model, model);
-    if (geminiApiKey === null) await repo.deleteSecrets([SETTING_KEYS.geminiApiKey]);
+    if (model !== undefined) await repo.setSetting(SETTING_KEYS.model, model);
+    if (geminiApiKey === null) await repo.deleteSettings([SETTING_KEYS.geminiApiKey]);
     else if (geminiApiKey !== undefined) await saveApiKey(repo, SETTING_KEYS.geminiApiKey, geminiApiKey, box);
-    if (geminiModel !== undefined) await repo.setSecret(SETTING_KEYS.geminiModel, geminiModel);
-    if (notes !== undefined) await repo.setSecret(SETTING_KEYS.notes, notes.trim());
-    res.json(await view());
+    if (geminiModel !== undefined) await repo.setSetting(SETTING_KEYS.geminiModel, geminiModel);
+    if (notes !== undefined) await repo.setSetting(SETTING_KEYS.notes, notes.trim());
+    res.json(await view(repo));
   }));
 
   /** The Gemini models your key can use. Picks one for you the first time (a "flash" model). */
-  r.get('/assistant/gemini-models', wrap(async (_req, res) => {
+  r.get('/assistant/gemini-models', wrap(async (_req, res, repo) => {
     const s = await readAssistantSettings(repo, env, box);
     if (!s.gemini.apiKey) return res.status(409).json({ error: { code: 'no_api_key', message: 'Add your Gemini API key first.' } });
     try {
@@ -157,7 +159,7 @@ export function settingsRouter(repo: Repository, env: NodeJS.ProcessEnv = proces
       let model = s.gemini.model;
       if (!model || !models.some((m) => m.id === model)) {
         model = defaultGeminiModel(models);
-        if (model) await repo.setSecret(SETTING_KEYS.geminiModel, model);
+        if (model) await repo.setSetting(SETTING_KEYS.geminiModel, model);
       }
       res.json({ models, model });
     } catch (err) {

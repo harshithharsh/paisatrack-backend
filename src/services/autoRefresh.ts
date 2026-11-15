@@ -1,6 +1,6 @@
 import type { DataSource } from '../domain/types.js';
 import { logger } from '../logger.js';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 import type { SyncService } from './syncService.js';
 
 /**
@@ -10,7 +10,7 @@ import type { SyncService } from './syncService.js';
  */
 export function startAutoRefresh({ sync, repo, dataSource, everyHours, checkMs = 60 * 60 * 1000, now = Date.now }: {
   sync: Pick<SyncService, 'refresh' | 'isRunning'>;
-  repo: Pick<Repository, 'lastSuccessfulSync'>;
+  repo: Pick<UserRepository, 'lastSuccessfulSync'>;
   dataSource: DataSource;
   everyHours: number;
   checkMs?: number;

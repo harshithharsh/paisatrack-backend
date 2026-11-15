@@ -1,9 +1,10 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { monthOf } from '../domain/budget.js';
 import { amountCounting, availableDebts, computeGoalProgress, outstandingOn, overlaps, type Debt, type Goal, type GoalProgress } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 import { receiptsFor } from '../services/goalReceipts.js';
 import { portfolioView } from '../services/portfolioView.js';
 
@@ -61,11 +62,8 @@ type ParsedGoal = z.infer<typeof goalSchema>;
 /** Today's date (YYYY-MM-DD) in the server's local time zone. */
 export const localToday = () => new Date().toLocaleDateString('en-CA');
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
-export function goalsRouter({ repo, dataSource, today = localToday }: {
-  repo: Repository;
+export function goalsRouter({ dataSource, today = localToday }: {
   dataSource: DataSource;
   today?: () => string;
 }): Router {
@@ -81,11 +79,11 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
   };
 
   // Goals see the same holdings as the rest of the app: INDmoney plus manual investments.
-  const holdingsNow = async () => {
+  const holdingsNow = async (repo: UserRepository) => {
     const view = await portfolioView(repo, dataSource);
     return view.available ? view.holdings : null;
   };
-  const debtsNow = async (): Promise<Debt[]> => {
+  const debtsNow = async (repo: UserRepository): Promise<Debt[]> => {
     const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
     return availableDebts(snap?.liabilities?.items ?? [], manual);
   };
@@ -94,10 +92,10 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
    * The goal as stored. A pay-off goal's target is what its debts owe right now and its start is ₹0 paid;
    * a saving goal's start is what already counts. Returns an error message when a pay-off goal has nothing to clear.
    */
-  const prepare = async (g: ParsedGoal) => {
+  const prepare = async (repo: UserRepository, g: ParsedGoal) => {
     const budgetItemIds = g.kind !== 'save' ? g.budgetItemIds : [];
     if (g.kind === 'payoff') {
-      const { outstanding } = outstandingOn(g, await debtsNow());
+      const { outstanding } = outstandingOn(g, await debtsNow(repo));
       if (!outstanding) return { error: 'Those debts have nothing outstanding to pay off.' } as const;
       const input = { ...g, targetAmount: outstanding, assetTypes: [], holdings: [], budgetItemIds };
       return { input, baseline: { startAmount: 0, startDate: today() } } as const;
@@ -108,11 +106,11 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
       return { input, baseline: { startAmount: 0, startDate: `${today().slice(0, 7)}-01` } } as const;
     }
     const input = { ...g, targetAmount: g.targetAmount!, liabilities: [], budgetItemIds };
-    return { input, baseline: { startAmount: amountCounting(input, await holdingsNow()), startDate: today() } } as const;
+    return { input, baseline: { startAmount: amountCounting(input, await holdingsNow(repo)), startDate: today() } } as const;
   };
 
   /** For pay-off goals linked to Budget lines: the lines' monthly plan and what was recorded this month. */
-  const withBudget = async (progress: GoalProgress[]): Promise<GoalProgress[]> => {
+  const withBudget = async (repo: UserRepository, progress: GoalProgress[]): Promise<GoalProgress[]> => {
     if (!progress.some((p) => p.kind !== 'save' && p.budgetItemIds.length)) return progress;
     const [{ items }, txns] = await Promise.all([repo.getBudgetPlan(), repo.listBudgetTransactions(monthOf(new Date(`${today()}T12:00:00`)))]);
     return progress.map((p) => {
@@ -129,9 +127,9 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     });
   };
 
-  r.get('/', wrap(async (_req, res) => {
+  r.get('/', wrap(async (_req, res, repo) => {
     const [stored, view, debts, { categories, items }] = await Promise.all([
-      repo.listGoals(), portfolioView(repo, dataSource), debtsNow(), repo.getBudgetPlan(),
+      repo.listGoals(), portfolioView(repo, dataSource), debtsNow(repo), repo.getBudgetPlan(),
     ]);
     const snap = view.snapshot;
     const holdings = view.available ? view.holdings : null;
@@ -146,7 +144,7 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
       dataSource,
       asOf: snap?.capturedAt ?? null,
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
-      goals: await withBudget(await Promise.all(goals.map(async (g) => {
+      goals: await withBudget(repo, await Promise.all(goals.map(async (g) => {
         if (g.kind !== 'receive') return computeGoalProgress(g, holdings, today(), debts);
         const { total, schedule } = await receiptsFor(repo, g, today());
         return { ...computeGoalProgress(g, holdings, today(), debts, total), schedule };
@@ -169,15 +167,15 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     });
   }));
 
-  r.post('/', wrap(async (req, res) => {
+  r.post('/', wrap(async (req, res, repo) => {
     const parsed = goalSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    const prepared = await prepare(parsed.data);
+    const prepared = await prepare(repo, parsed.data);
     if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
     res.status(201).json(await repo.createGoal(prepared.input, prepared.baseline));
   }));
 
-  r.put('/:id', wrap(async (req, res) => {
+  r.put('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     const parsed = goalSchema.safeParse(req.body);
@@ -202,7 +200,7 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
         liabilities: g.kind === 'payoff' ? g.liabilities : [], budgetItemIds: g.kind !== 'save' ? g.budgetItemIds : [],
       });
     } else {
-      const prepared = await prepare(g);
+      const prepared = await prepare(repo, g);
       if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
       goal = await repo.updateGoal(id, prepared.input, prepared.baseline);
     }
@@ -210,12 +208,12 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     res.json(goal);
   }));
 
-  r.post('/:id/close', wrap(async (req, res) => {
+  r.post('/:id/close', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const goal = id ? (await repo.listGoals()).find((g) => g.id === id) : undefined;
     if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     if (goal.closedAt) return res.status(409).json({ error: { code: 'already_closed', message: 'This goal is already closed.' } });
-    const progress = computeGoalProgress(goal, await holdingsNow(), today(), await debtsNow());
+    const progress = computeGoalProgress(goal, await holdingsNow(repo), today(), await debtsNow(repo));
     if (progress.status !== 'achieved') {
       return res.status(409).json({
         error: { code: 'not_achieved', message: 'Only an achieved goal can be closed. Delete it instead if you no longer need it.' },
@@ -224,7 +222,7 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     res.json(await repo.setGoalClosed(goal.id, { closedAmount: progress.currentAmount! }));
   }));
 
-  r.patch('/:id/enabled', wrap(async (req, res) => {
+  r.patch('/:id/enabled', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: 'Send { "enabled": true | false }' } });
@@ -234,14 +232,14 @@ export function goalsRouter({ repo, dataSource, today = localToday }: {
     res.json(await repo.setGoalEnabled(id!, parsed.data.enabled));
   }));
 
-  r.post('/:id/reopen', wrap(async (req, res) => {
+  r.post('/:id/reopen', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const goal = id ? await repo.setGoalClosed(id, null) : null;
     if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
     res.json(goal);
   }));
 
-  r.delete('/:id', wrap(async (req, res) => {
+  r.delete('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteGoal(id))) {
       return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });

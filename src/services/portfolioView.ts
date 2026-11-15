@@ -1,7 +1,7 @@
 import { computeAllocation, computeSummary } from '../domain/calculations.js';
 import { manualToHolding } from '../domain/manual.js';
 import type { AllocationSlice, DataSource, Holding, PortfolioSummary } from '../domain/types.js';
-import type { Repository, Snapshot } from '../repositories/types.js';
+import type { Snapshot, UserRepository } from '../repositories/types.js';
 
 export interface PortfolioView {
   snapshot: Snapshot | null;
@@ -25,23 +25,23 @@ const HIDDEN_KEY = 'holdings:hidden';
 const sameHolding = (h: { assetName: string; broker: string | null }, x: HiddenHolding) =>
   h.assetName.trim().toLowerCase() === x.name.trim().toLowerCase() && (h.broker ?? '').toLowerCase() === (x.broker ?? '').toLowerCase();
 
-export async function hiddenHoldings(repo: Repository): Promise<HiddenHolding[]> {
+export async function hiddenHoldings(repo: UserRepository): Promise<HiddenHolding[]> {
   try {
-    const v = JSON.parse((await repo.getSecret(HIDDEN_KEY)) ?? '[]');
+    const v = JSON.parse((await repo.getSetting(HIDDEN_KEY)) ?? '[]');
     return Array.isArray(v) ? v : [];
   } catch {
     return [];
   }
 }
-export async function setHiddenHoldings(repo: Repository, list: HiddenHolding[]) {
-  await repo.setSecret(HIDDEN_KEY, JSON.stringify(list));
+export async function setHiddenHoldings(repo: UserRepository, list: HiddenHolding[]) {
+  await repo.setSetting(HIDDEN_KEY, JSON.stringify(list));
 }
 
 /** Your names for synced asset classes: INDmoney's / Upstox's name → yours (e.g. "Others" → "Watches"). */
 const CLASS_NAMES_KEY = 'holdings:assetTypeNames';
-export async function assetTypeNames(repo: Repository): Promise<Record<string, string>> {
+export async function assetTypeNames(repo: UserRepository): Promise<Record<string, string>> {
   try {
-    const v = JSON.parse((await repo.getSecret(CLASS_NAMES_KEY)) ?? '{}');
+    const v = JSON.parse((await repo.getSetting(CLASS_NAMES_KEY)) ?? '{}');
     return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
   } catch {
     return {};
@@ -52,14 +52,14 @@ export async function assetTypeNames(repo: Repository): Promise<Record<string, s
  * Renames an asset class (or merges it into another): your own entries in it change type, and synced holdings
  * that show under it are remembered by their original class name, so they keep syncing under the new name.
  */
-export async function renameAssetType(repo: Repository, from: string, to: string): Promise<{ manual: number }> {
+export async function renameAssetType(repo: UserRepository, from: string, to: string): Promise<{ manual: number }> {
   const names = await assetTypeNames(repo);
   // Original names that currently show as `from` (renamed earlier, or never renamed) now show as `to`.
   for (const [original, shown] of Object.entries(names)) if (shown === from) names[original] = to;
   // And a synced class still called `from` (never renamed) shows as `to` too.
   names[from] = to;
   for (const [original, shown] of Object.entries(names)) if (original === shown) delete names[original];
-  await repo.setSecret(CLASS_NAMES_KEY, JSON.stringify(names));
+  await repo.setSetting(CLASS_NAMES_KEY, JSON.stringify(names));
   let manual = 0;
   for (const m of await repo.listManualInvestments()) {
     if (m.assetType !== from) continue;
@@ -69,7 +69,7 @@ export async function renameAssetType(repo: Repository, from: string, to: string
   return { manual };
 }
 
-export async function portfolioView(repo: Repository, dataSource: DataSource): Promise<PortfolioView> {
+export async function portfolioView(repo: UserRepository, dataSource: DataSource): Promise<PortfolioView> {
   const [snapshot, manual, manualDebts, hidden, names] = await Promise.all([
     repo.latestSnapshot(dataSource),
     repo.listManualInvestments(),

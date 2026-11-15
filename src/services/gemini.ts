@@ -1,4 +1,4 @@
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
 import { callTool, contextNote, MAX_ROUNDS, SYSTEM, TOO_MANY_STEPS, TOOLS, toolbox, type AssistantChange } from './assistant.js';
 
@@ -115,7 +115,7 @@ export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, b
   apiKey: string;
   model: string;
   notes: string;
-  repo: Repository;
+  repo: UserRepository;
   budget: BudgetRouter;
   history: GeminiContent[];
   today?: Date;

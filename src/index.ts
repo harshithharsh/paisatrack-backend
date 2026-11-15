@@ -3,6 +3,7 @@ import { loadConfig, missingLiveConfig } from './config.js';
 import { createPool, migrate } from './db/pool.js';
 import { logger, setLogLevel } from './logger.js';
 import { PgRepository } from './repositories/pgRepository.js';
+import { OWNER_ID } from './repositories/types.js';
 import { startAutoRefresh } from './services/autoRefresh.js';
 
 const config = loadConfig();
@@ -22,8 +23,9 @@ const repo = new PgRepository(pool);
 const { app, sync, source } = createApp(config, repo);
 app.listen(config.PORT, config.HOST, () => {
   logger.info(`API listening on http://${config.HOST}:${config.PORT}`, { mode: config.INDMONEY_MODE });
-  if (!['127.0.0.1', 'localhost', '::1'].includes(config.HOST)) logger.warn(`HOST=${config.HOST}: the API has no login and is reachable from other devices on this network.`);
+  if (!['127.0.0.1', 'localhost', '::1'].includes(config.HOST)) logger.warn(`HOST=${config.HOST}: the API is reachable from other devices on this network.`);
   if (config.INDMONEY_MODE === 'mock') logger.warn('INDMONEY_MODE=mock: serving labelled MOCK data, not INDmoney.');
   for (const m of missingLiveConfig(config)) logger.warn(`Missing configuration: ${m}`);
-  startAutoRefresh({ sync, repo, dataSource: source.dataSource, everyHours: config.AUTO_REFRESH_HOURS });
+  if (!config.INVITE_CODE) logger.info('INVITE_CODE is not set: sign-up is closed.');
+  startAutoRefresh({ sync, repo: repo.forUser(OWNER_ID), dataSource: source.dataSource, everyHours: config.AUTO_REFRESH_HOURS });
 });

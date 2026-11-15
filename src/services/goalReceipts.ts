@@ -1,6 +1,6 @@
 import { monthOf } from '../domain/budget.js';
 import type { Goal, GoalScheduleMonth } from '../domain/goals.js';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 
 const nextMonth = (m: string) => {
   const [y, mo] = m.split('-').map(Number);
@@ -12,7 +12,7 @@ const nextMonth = (m: string) => {
  * Every month from the start to the target date is listed; months that haven't come yet have no amount.
  * The amount due each month is the target spread evenly over those months.
  */
-export async function receiptsFor(repo: Repository, goal: Goal, todayIso: string): Promise<{ total: number; schedule: GoalScheduleMonth[] }> {
+export async function receiptsFor(repo: UserRepository, goal: Goal, todayIso: string): Promise<{ total: number; schedule: GoalScheduleMonth[] }> {
   const first = goal.startDate.slice(0, 7);
   const last = goal.targetDate.slice(0, 7);
   const now = monthOf(new Date(`${todayIso}T12:00:00`));

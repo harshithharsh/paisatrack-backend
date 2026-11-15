@@ -1,6 +1,6 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { Repository } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 import { localToday } from './goals.js';
 
 const isoDate = z
@@ -25,11 +25,9 @@ const entrySchema = z.object({
   expiresOn: isoDate.nullable().default(null),
 });
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
 /** Loyalty and reward points. Tracked for their value and expiry only; never added to money totals. */
-export function rewardsRouter(repo: Repository, today: () => string = localToday): Router {
+export function rewardsRouter(today: () => string = localToday): Router {
   const r = Router();
   const notFound = (res: Response) => res.status(404).json({ error: { code: 'not_found', message: 'Reward program not found' } });
   const invalid = (res: Response, err: z.ZodError) => res.status(400).json({ error: { code: 'invalid', message: err.issues[0]?.message ?? 'Invalid input' } });
@@ -40,9 +38,9 @@ export function rewardsRouter(repo: Repository, today: () => string = localToday
     return Number.isInteger(id) && id > 0 ? id : null;
   };
 
-  r.get('/', wrap(async (_req, res) => res.json({ programs: await repo.listRewardPrograms() })));
+  r.get('/', wrap(async (_req, res, repo) => res.json({ programs: await repo.listRewardPrograms() })));
 
-  r.post('/', wrap(async (req, res) => {
+  r.post('/', wrap(async (req, res, repo) => {
     const parsed = programSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     try {
@@ -53,7 +51,7 @@ export function rewardsRouter(repo: Repository, today: () => string = localToday
     }
   }));
 
-  r.put('/:id', wrap(async (req, res) => {
+  r.put('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = programSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
@@ -66,13 +64,13 @@ export function rewardsRouter(repo: Repository, today: () => string = localToday
     }
   }));
 
-  r.delete('/:id', wrap(async (req, res) => {
+  r.delete('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteRewardProgram(id))) return notFound(res);
     res.status(204).end();
   }));
 
-  r.post('/:id/entries', wrap(async (req, res) => {
+  r.post('/:id/entries', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = entrySchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);

@@ -220,11 +220,11 @@ describe('pay-off goals API', () => {
 
   it('starts the target at what the linked debts owe, tracks payments, and shows the linked Budget lines', async () => {
     const { app, repo } = setup();
-    const loan = await repo.createManualLiability({ name: 'Car loan', kind: 'loan', lender: null, amount: 120000, dueDate: null });
-    const other = await repo.createManualLiability({ name: 'Watch', kind: 'other', lender: null, amount: 30000, dueDate: null });
-    await repo.replaceBudgetPlan({ categories: [{ name: 'Debt Repayment / EMI', kind: 'expense', items: [{ name: 'Car EMI', planned: 10000, note: null }] }] });
-    const { items, categories } = await repo.getBudgetPlan();
-    await repo.createBudgetTransaction({
+    const loan = await repo.forUser(1).createManualLiability({ name: 'Car loan', kind: 'loan', lender: null, amount: 120000, dueDate: null });
+    const other = await repo.forUser(1).createManualLiability({ name: 'Watch', kind: 'other', lender: null, amount: 30000, dueDate: null });
+    await repo.forUser(1).replaceBudgetPlan({ categories: [{ name: 'Debt Repayment / EMI', kind: 'expense', items: [{ name: 'Car EMI', planned: 10000, note: null }] }] });
+    const { items, categories } = await repo.forUser(1).getBudgetPlan();
+    await repo.forUser(1).createBudgetTransaction({
       date: new Date().toLocaleDateString('en-CA'), amount: 10000, categoryId: categories[0].id, itemId: items[0].id, account: null, description: null,
       currency: 'INR', foreignAmount: null, fxRate: null,
     });
@@ -240,7 +240,7 @@ describe('pay-off goals API', () => {
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ kind: 'payoff', targetAmount: 120000, startAmount: 0, assetTypes: [] });
 
-    await repo.updateManualLiability(loan.id, { name: 'Car loan', kind: 'loan', lender: null, amount: 90000, dueDate: null });
+    await repo.forUser(1).updateManualLiability(loan.id, { name: 'Car loan', kind: 'loan', lender: null, amount: 90000, dueDate: null });
     const g = (await request(app).get('/api/goals')).body.goals.find((x: { id: number }) => x.id === created.body.id);
     expect(g).toMatchObject({ currentAmount: 30000, outstandingAmount: 90000, progressPct: 25 });
     expect(g.budget).toEqual({ lines: [{ id: items[0].id, name: 'Car EMI', planned: 10000, paidThisMonth: 10000 }], planned: 10000, paidThisMonth: 10000 });
@@ -256,7 +256,7 @@ describe('pay-off goals API', () => {
 
   it('rejects pay-off goals with no debts or nothing owed', async () => {
     const { app, repo } = setup();
-    const paid = await repo.createManualLiability({ name: 'Paid', kind: 'loan', lender: null, amount: 0, dueDate: null });
+    const paid = await repo.forUser(1).createManualLiability({ name: 'Paid', kind: 'loan', lender: null, amount: 0, dueDate: null });
     expect((await request(app).post('/api/goals').send({ name: 'x', kind: 'payoff', targetDate: '2099-01-01', liabilities: [] })).status).toBe(400);
     const none = await request(app).post('/api/goals').send({
       name: 'x', kind: 'payoff', targetDate: '2099-01-01', liabilities: [{ key: `manual:${paid.id}`, name: 'Paid', kind: 'loan' }],

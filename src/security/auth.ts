@@ -3,24 +3,21 @@ import { promisify } from 'node:util';
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { logger } from '../logger.js';
-import type { Repository } from '../repositories/types.js';
+import { OWNER_ID, type Repository, type User } from '../repositories/types.js';
+import './session.js';
 
 const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
-const ACCOUNT_KEY = 'auth:account';
-const SESSIONS_KEY = 'auth:sessions';
 const COOKIE = 'pt_session';
 const SESSION_DAYS = 30;
 const MAX_SESSIONS = 20;
 const MAX_FAILURES = 5;
 const LOCK_MS = 60_000;
-
-/** The one login for this app. The password itself is never stored: only a salted scrypt hash. */
-interface Account { name: string; salt: string; hash: string }
-/** Signed-in browsers: a hash of each session token (never the token) and when it expires. */
-interface Session { h: string; exp: number }
+/** How many accounts or addresses the wrong-password counters remember before starting over. */
+const MAX_TRACKED = 10_000;
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const sameText = (a: string, b: string) => timingSafeEqual(Buffer.from(sha(a), 'hex'), Buffer.from(sha(b), 'hex'));
 const cookieOf = (req: Request) => {
   for (const part of (req.headers.cookie ?? '').split(';')) {
     const [k, ...v] = part.trim().split('=');
@@ -32,113 +29,195 @@ const cookieOf = (req: Request) => {
 type Handler = (req: Request, res: Response) => Promise<unknown>;
 const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
-/**
- * Login for the app. Until a login is created the app is open (so it can be set up); once one exists,
- * every /api route except /api/auth and /api/health needs a signed-in session cookie.
- */
-export function createAuth(repo: Repository, now: () => number = Date.now): { router: Router; guard: RequestHandler } {
-  let account: Account | null | undefined;
-  let sessions: Session[] | undefined;
-  let failures = 0;
-  let lockedUntil = 0;
+/** Counts wrong tries per key (an account, or an address guessing invite codes) and locks that key for a minute after five. */
+function lockouts(now: () => number) {
+  const tries = new Map<string, { failures: number; lockedUntil: number }>();
+  return {
+    locked: (key: string) => now() < (tries.get(key)?.lockedUntil ?? 0),
+    fail(key: string) {
+      if (tries.size >= MAX_TRACKED && !tries.has(key)) tries.clear();
+      const t = tries.get(key) ?? { failures: 0, lockedUntil: 0 };
+      t.failures += 1;
+      if (t.failures >= MAX_FAILURES) {
+        t.failures = 0;
+        t.lockedUntil = now() + LOCK_MS;
+      }
+      tries.set(key, t);
+    },
+    clear: (key: string) => tries.delete(key),
+  };
+}
 
-  const loadAccount = async () => {
-    if (account === undefined) {
-      try {
-        const raw = await repo.getSecret(ACCOUNT_KEY);
-        account = raw ? (JSON.parse(raw) as Account) : null;
-      } catch {
-        account = null;
+export interface AuthOptions {
+  /** Sign-up needs this code. Unset means sign-up is closed. */
+  inviteCode?: string;
+  /** Gives the owner's account (made before accounts had emails) its email, the first time it is seen without one. */
+  ownerEmail?: string;
+  now?: () => number;
+}
+
+/**
+ * Accounts and login. Each person signs up with an invite code and logs in with email and password; a session
+ * cookie then says who they are. The guard puts that user's own repository on the request, which is the only way
+ * routes reach data. Until the first account exists the app is open (so it can be set up) and acts as the owner.
+ */
+export function createAuth(repo: Repository, { inviteCode, ownerEmail, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
+  const locks = lockouts(now);
+  let anyUsers = false;
+  const configured = async () => {
+    if (!anyUsers) anyUsers = (await repo.countUsers()) > 0;
+    return anyUsers;
+  };
+
+  // OWNER_EMAIL is applied once, to an owner account that has no email yet.
+  let ownerChecked = false;
+  const owner = async () => {
+    let o = await repo.getUser(OWNER_ID);
+    if (o && !ownerChecked) {
+      ownerChecked = true;
+      const wanted = z.string().trim().toLowerCase().email().max(254).safeParse(ownerEmail);
+      if (o.email === null && wanted.success) {
+        try {
+          o = (await repo.setUserEmail(OWNER_ID, wanted.data)) ?? o;
+          logger.info('owner email set from OWNER_EMAIL');
+        } catch {
+          logger.warn('OWNER_EMAIL could not be set: another account already uses it');
+        }
       }
     }
-    return account;
+    return o;
   };
-  const loadSessions = async () => {
-    if (!sessions) {
-      try {
-        sessions = JSON.parse((await repo.getSecret(SESSIONS_KEY)) ?? '[]') as Session[];
-      } catch {
-        sessions = [];
-      }
-    }
-    sessions = sessions.filter((s) => s.exp > now());
-    return sessions;
-  };
-  const signedIn = async (req: Request) => {
+
+  const userOf = async (req: Request): Promise<User | null> => {
     const token = cookieOf(req);
-    if (!token) return false;
-    const h = sha(token);
-    return (await loadSessions()).some((s) => s.h === h);
+    if (!token) return null;
+    const session = await repo.findSession(sha(token), now());
+    return session ? repo.getUser(session.userId) : null;
   };
   const setCookie = (res: Response, value: string, maxAge: number) =>
     res.setHeader('Set-Cookie', `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`);
-  const startSession = async (res: Response) => {
+  const startSession = async (res: Response, user: User) => {
     const token = randomBytes(32).toString('base64url');
-    const list = [...(await loadSessions()), { h: sha(token), exp: now() + SESSION_DAYS * 86_400_000 }].slice(-MAX_SESSIONS);
-    sessions = list;
-    await repo.setSecret(SESSIONS_KEY, JSON.stringify(list));
+    await repo.createSession(user.id, sha(token), now() + SESSION_DAYS * 86_400_000, MAX_SESSIONS);
     setCookie(res, token, SESSION_DAYS * 86_400);
   };
   const fail = (res: Response, status: number, code: string, message: string) => res.status(status).json({ error: { code, message } });
+  const hashPassword = async (password: string) => {
+    const salt = randomBytes(16);
+    return { passwordSalt: salt.toString('base64'), passwordHash: (await scrypt(password, salt, 64)).toString('base64') };
+  };
+  /** What the browser is told about who is signed in. Never the hash. */
+  const view = async (user: User | null) => ({
+    configured: await configured(),
+    authenticated: !!user,
+    name: user?.name ?? null,
+    email: user?.email ?? null,
+    isOwner: user?.id === OWNER_ID,
+    signupOpen: !!inviteCode,
+  });
 
   const password = z.string().min(8, 'Use at least 8 characters').max(200, 'Keep the password under 200 characters');
+  const name = z.string().trim().min(1, 'Enter your name').max(40, 'Keep the name under 40 characters');
+  const email = z.string().trim().toLowerCase().email('Enter a valid email address').max(254, 'That email is too long');
+  const isDuplicate = (err: unknown) => /unique|duplicate/i.test(String(err));
   const r = Router();
 
   r.get('/me', wrap(async (req, res) => {
-    const a = await loadAccount();
-    res.json({ configured: !!a, authenticated: !!a && (await signedIn(req)), name: a?.name ?? null });
+    await owner();
+    res.json(await view(await userOf(req)));
   }));
 
-  // First run only: choose the name and password. Refused once a login exists.
+  // First run only: creates the owner's account. Refused once any account exists.
   r.post('/setup', wrap(async (req, res) => {
-    if (await loadAccount()) return fail(res, 409, 'already_set_up', 'A login already exists. Log in instead.');
-    const parsed = z.object({ name: z.string().trim().min(1, 'Enter your name').max(40, 'Keep the name under 40 characters'), password }).safeParse(req.body);
+    if (await configured()) return fail(res, 409, 'already_set_up', 'A login already exists. Log in instead.');
+    const parsed = z.object({ name, password, email: email.optional() }).safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Invalid input');
-    const salt = randomBytes(16);
-    const hash = await scrypt(parsed.data.password, salt, 64);
-    account = { name: parsed.data.name, salt: salt.toString('base64'), hash: hash.toString('base64') };
-    await repo.setSecret(ACCOUNT_KEY, JSON.stringify(account));
-    await startSession(res);
-    logger.info('login created');
-    res.status(201).json({ configured: true, authenticated: true, name: account.name });
+    const user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email ?? null, ...(await hashPassword(parsed.data.password)) });
+    anyUsers = true;
+    await startSession(res, user);
+    logger.info('owner account created');
+    res.status(201).json(await view(user));
+  }));
+
+  // Invite-only: needs the code in INVITE_CODE. With no code configured, nobody can sign up.
+  r.post('/signup', wrap(async (req, res) => {
+    if (!inviteCode) return fail(res, 403, 'signup_closed', 'Sign-up isn’t open right now.');
+    if (!(await configured())) return fail(res, 409, 'not_set_up', 'The owner’s account has to be created first.');
+    const from = `invite:${req.ip ?? ''}`;
+    if (locks.locked(from)) return fail(res, 429, 'locked', 'Too many wrong invite codes. Wait a minute and try again.');
+    const parsed = z.object({ name, email, password, inviteCode: z.string().max(200) }).safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Invalid input');
+    if (!sameText(parsed.data.inviteCode.trim(), inviteCode)) {
+      locks.fail(from);
+      logger.warn('sign-up refused: wrong invite code');
+      return fail(res, 403, 'bad_invite', 'That invite code isn’t right.');
+    }
+    if (await repo.findUserByEmail(parsed.data.email)) return fail(res, 409, 'email_taken', 'An account with this email already exists. Log in instead.');
+    let user: User;
+    try {
+      user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email, ...(await hashPassword(parsed.data.password)) });
+    } catch (err) {
+      if (isDuplicate(err)) return fail(res, 409, 'email_taken', 'An account with this email already exists. Log in instead.');
+      throw err;
+    }
+    await startSession(res, user);
+    logger.info('account created', { userId: user.id });
+    res.status(201).json(await view(user));
   }));
 
   r.post('/login', wrap(async (req, res) => {
-    const a = await loadAccount();
-    if (!a) return fail(res, 409, 'not_set_up', 'Create a login first.');
-    if (now() < lockedUntil) return fail(res, 429, 'locked', 'Too many wrong passwords. Wait a minute and try again.');
+    if (!(await configured())) return fail(res, 409, 'not_set_up', 'Create a login first.');
     const given = typeof req.body?.password === 'string' ? (req.body.password as string).slice(0, 200) : '';
-    const hash = await scrypt(given, Buffer.from(a.salt, 'base64'), 64);
-    if (!given || !timingSafeEqual(hash, Buffer.from(a.hash, 'base64'))) {
-      failures += 1;
-      if (failures >= MAX_FAILURES) {
-        failures = 0;
-        lockedUntil = now() + LOCK_MS;
-      }
-      logger.warn('login failed');
-      return fail(res, 401, 'wrong_password', 'That password isn’t right.');
+    const sentEmail = req.body?.email;
+    let user: User | null;
+    let key: string;
+    if (sentEmail === undefined || sentEmail === null || sentEmail === '') {
+      // The owner's account from before emails: password alone, until it has an email.
+      const o = await owner();
+      if (!o || o.email !== null) return fail(res, 400, 'email_required', 'Enter your email.');
+      user = o;
+      key = `user:${o.id}`;
+    } else {
+      const parsed = email.safeParse(sentEmail);
+      if (!parsed.success) return fail(res, 400, 'invalid', 'Enter a valid email address');
+      await owner();
+      user = await repo.findUserByEmail(parsed.data);
+      key = `email:${parsed.data}`;
     }
-    failures = 0;
-    await startSession(res);
-    res.json({ configured: true, authenticated: true, name: a.name });
+    if (locks.locked(key)) return fail(res, 429, 'locked', 'Too many wrong passwords. Wait a minute and try again.');
+    // An unknown email costs the same work as a known one, so the answer doesn't reveal which emails have accounts.
+    const hash = await scrypt(given, Buffer.from(user?.passwordSalt ?? 'bm8tc3VjaC1hY2NvdW50', 'base64'), 64);
+    const stored = user ? Buffer.from(user.passwordHash, 'base64') : null;
+    if (!given || !user || !stored || stored.length !== hash.length || !timingSafeEqual(hash, stored)) {
+      locks.fail(key);
+      logger.warn('login failed');
+      return fail(res, 401, 'wrong_password', sentEmail ? 'That email or password isn’t right.' : 'That password isn’t right.');
+    }
+    locks.clear(key);
+    await startSession(res, user);
+    res.json(await view(user));
   }));
 
   r.post('/logout', wrap(async (req, res) => {
     const token = cookieOf(req);
-    if (token) {
-      const h = sha(token);
-      sessions = (await loadSessions()).filter((s) => s.h !== h);
-      await repo.setSecret(SESSIONS_KEY, JSON.stringify(sessions));
-    }
+    if (token) await repo.deleteSession(sha(token));
     setCookie(res, '', 0);
-    res.json({ configured: !!(await loadAccount()), authenticated: false, name: account?.name ?? null });
+    res.json(await view(null));
   }));
 
   const guard: RequestHandler = (req, res, next) => {
     if (req.path === '/health' || req.path.startsWith('/auth/')) return next();
     (async () => {
-      if (!(await loadAccount()) || (await signedIn(req))) return next();
-      fail(res, 401, 'unauthenticated', 'Log in to continue.');
+      let userId: number;
+      if (!(await configured())) userId = OWNER_ID; // nothing to protect yet: first-run setup
+      else {
+        const user = await userOf(req);
+        if (!user) return fail(res, 401, 'unauthenticated', 'Log in to continue.');
+        userId = user.id;
+      }
+      req.userId = userId;
+      req.userRepo = repo.forUser(userId);
+      next();
     })().catch(next);
   };
 

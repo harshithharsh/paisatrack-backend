@@ -1,7 +1,7 @@
 import { monthOf } from '../domain/budget.js';
 import { availableDebts, computeGoalProgress } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
 import { receiptsFor } from './goalReceipts.js';
 import { portfolioView } from './portfolioView.js';
@@ -18,14 +18,14 @@ const r0 = (n: number | null | undefined) => (n == null ? null : Math.round(n));
 const r1 = (n: number | null | undefined) => (n == null ? null : Math.round(n * 10) / 10);
 
 /** The whole picture in one compact object, for the dashboard brief and for Rupa's get_overview tool: totals, allocation, biggest movers, debts, goals and this month's budget. */
-export async function briefFacts(repo: Repository, dataSource: DataSource, budget: BudgetRouter, today: Date) {
+export async function briefFacts(repo: UserRepository, dataSource: DataSource, budget: BudgetRouter, today: Date) {
   const view = await portfolioView(repo, dataSource);
   if (!view.available) return null;
   const s = view.summary;
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const [snap, manualDebts, goals, month] = await Promise.all([
     repo.latestSnapshot(dataSource), repo.listManualLiabilities(), repo.listGoals(),
-    budget.view(monthOf(today)) as Promise<unknown> as Promise<MonthView>,
+    budget.view(repo, monthOf(today)) as Promise<unknown> as Promise<MonthView>,
   ]);
   const received = await Promise.all(goals.map(async (g) => (g.kind === 'receive' ? (await receiptsFor(repo, g, iso)).total : null)));
   const debts = availableDebts(snap?.liabilities?.items ?? [], manualDebts);

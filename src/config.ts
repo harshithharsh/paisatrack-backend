@@ -26,6 +26,10 @@ const schema = z.object({
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   /** Refresh automatically once the last sync is this many hours old (0 turns it off). */
   AUTO_REFRESH_HOURS: z.coerce.number().min(0).max(24 * 30).default(24),
+  /** People sign up with this code. Unset = sign-up is closed. */
+  INVITE_CODE: z.preprocess(emptyToUndefined, z.string().min(8, 'INVITE_CODE must be at least 8 characters').optional()),
+  /** Email for the owner's account, applied once if that account has none (it was created before accounts had emails). */
+  OWNER_EMAIL: z.preprocess(emptyToUndefined, z.string().email().optional()),
 });
 
 export type Config = z.infer<typeof schema> & { toolArgs: Record<string, Record<string, unknown>> };

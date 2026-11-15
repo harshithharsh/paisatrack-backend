@@ -116,7 +116,7 @@ describe('Upstox one-time sync', () => {
     const once = await request(a).post('/api/connections/upstox/sync-once');
     expect(once.body).toMatchObject({ ok: true, holdings: 3, refreshed: true });
     expect(f).toHaveBeenCalledTimes(1);
-    expect((await repo.latestUpstoxSnapshot())!.rows).toHaveLength(3);
+    expect((await repo.forUser(1).latestUpstoxSnapshot())!.rows).toHaveLength(3);
 
     // INDmoney's row keeps its name and today's value, and gets the cost from Upstox (120.5 × 28).
     const holdings = (await request(a).get('/api/portfolio/holdings')).body.holdings;
@@ -143,7 +143,7 @@ describe('Upstox one-time sync', () => {
     const once = await request(a).post('/api/connections/upstox/sync-once');
     expect(once.status).toBe(403);
     expect(once.body.error.code).toBe('forbidden');
-    expect(await repo.latestUpstoxSnapshot()).toBeNull();
+    expect(await repo.forUser(1).latestUpstoxSnapshot()).toBeNull();
   });
 
   it('reports not configured without a token', async () => {

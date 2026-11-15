@@ -220,3 +220,119 @@ CREATE TABLE IF NOT EXISTS upstox_snapshots (
   fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   rows        JSONB NOT NULL
 );
+
+-- =====================================================================================================
+-- Accounts. Everything a person enters belongs to one user (user_id); user 1 is the owner, the only
+-- account that can connect INDmoney and Upstox. This whole file runs as one transaction at startup.
+-- =====================================================================================================
+CREATE TABLE IF NOT EXISTS users (
+  id             SERIAL PRIMARY KEY,
+  name           TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+  -- Lower-case. NULL only for the owner's login made before accounts had emails, until one is set.
+  email          TEXT UNIQUE CHECK (email = lower(email) AND length(email) BETWEEN 3 AND 254),
+  -- scrypt hash and salt (base64). The password itself is never stored.
+  password_hash  TEXT NOT NULL,
+  password_salt  TEXT NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Signed-in browsers: a hash of each session token (never the token), whose it is and when it expires.
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash  TEXT PRIMARY KEY,
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions(user_id);
+
+-- Each user's own settings: assistant provider, model, API keys (encrypted), notes, hidden holdings,
+-- asset type names, loan statuses and the dashboard brief. oauth_secrets keeps only the INDmoney connection.
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key         TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, key)
+);
+
+-- One-time move from the single login to accounts. Safe to run again: each step only acts on what is left.
+DO $$
+DECLARE
+  acct json;
+  legacy boolean;
+  t text;
+  data_tables text[] := ARRAY['sync_runs', 'portfolio_snapshots', 'holdings', 'raw_payloads', 'upstox_snapshots', 'goals',
+    'manual_investments', 'manual_liabilities', 'budget_categories', 'budget_items', 'budget_transactions',
+    'budget_accounts', 'reward_programs', 'reward_entries'];
+BEGIN
+  -- 1. The existing login becomes user 1 (the owner) with the same password hash, and stays signed in.
+  IF NOT EXISTS (SELECT 1 FROM users) THEN
+    SELECT value::json INTO acct FROM oauth_secrets WHERE key = 'auth:account';
+    IF acct IS NOT NULL THEN
+      INSERT INTO users (id, name, email, password_hash, password_salt)
+        VALUES (1, left(acct->>'name', 40), NULL, acct->>'hash', acct->>'salt');
+      PERFORM setval(pg_get_serial_sequence('users', 'id'), 1, true);
+      INSERT INTO sessions (token_hash, user_id, expires_at)
+        SELECT e->>'h', 1, to_timestamp((e->>'exp')::double precision / 1000)
+        FROM oauth_secrets s, json_array_elements(s.value::json) e
+        WHERE s.key = 'auth:sessions'
+        ON CONFLICT DO NOTHING;
+    ELSE
+      -- Data with nobody to give it to: stop (nothing is changed) rather than guess.
+      legacy := false;
+      FOREACH t IN ARRAY data_tables LOOP
+        IF NOT legacy THEN EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I)', t) INTO legacy; END IF;
+      END LOOP;
+      IF legacy THEN
+        RAISE EXCEPTION 'This database has data but no login. Create a login with the previous version of PaisaTrack first, then start this version again.';
+      END IF;
+    END IF;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM users WHERE id = 1) THEN
+    DELETE FROM oauth_secrets WHERE key IN ('auth:account', 'auth:sessions');
+    -- 2. Personal settings move from the app-wide table to the owner.
+    INSERT INTO user_settings (user_id, key, value, updated_at)
+      SELECT 1, key, value, updated_at FROM oauth_secrets
+      WHERE key LIKE 'assistant:%' OR key LIKE 'holdings:%' OR key = 'liabilities:status'
+      ON CONFLICT DO NOTHING;
+    DELETE FROM oauth_secrets WHERE key LIKE 'assistant:%' OR key LIKE 'holdings:%' OR key = 'liabilities:status';
+  END IF;
+
+  -- 3. Every data table gets its owner; rows from before accounts belong to user 1.
+  FOREACH t IN ARRAY data_tables LOOP
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = t AND column_name = 'user_id' AND is_nullable = 'NO') THEN
+      EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id)', t);
+      EXECUTE format('UPDATE %I SET user_id = 1 WHERE user_id IS NULL', t);
+      EXECUTE format('ALTER TABLE %I ALTER COLUMN user_id SET NOT NULL', t);
+    END IF;
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (user_id)', t || '_user_idx', t);
+  END LOOP;
+END $$;
+
+-- Names are unique per user, not across everyone.
+ALTER TABLE budget_categories DROP CONSTRAINT IF EXISTS budget_categories_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS budget_categories_user_name_key ON budget_categories (user_id, name);
+ALTER TABLE budget_accounts DROP CONSTRAINT IF EXISTS budget_accounts_kind_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS budget_accounts_user_kind_name_key ON budget_accounts (user_id, kind, name);
+ALTER TABLE reward_programs DROP CONSTRAINT IF EXISTS reward_programs_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS reward_programs_user_name_key ON reward_programs (user_id, name);
+
+-- A row can only point at its own user's rows: a transaction at that user's category and line, a line at
+-- that user's category, a points entry at that user's program. The database refuses anything else.
+CREATE UNIQUE INDEX IF NOT EXISTS budget_categories_id_user_key ON budget_categories (id, user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS budget_items_id_user_key ON budget_items (id, user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS reward_programs_id_user_key ON reward_programs (id, user_id);
+ALTER TABLE budget_items DROP CONSTRAINT IF EXISTS budget_items_category_user_fkey;
+ALTER TABLE budget_items ADD CONSTRAINT budget_items_category_user_fkey
+  FOREIGN KEY (category_id, user_id) REFERENCES budget_categories (id, user_id) ON DELETE CASCADE;
+ALTER TABLE budget_transactions DROP CONSTRAINT IF EXISTS budget_transactions_category_user_fkey;
+ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_category_user_fkey
+  FOREIGN KEY (category_id, user_id) REFERENCES budget_categories (id, user_id) ON DELETE CASCADE;
+ALTER TABLE budget_transactions DROP CONSTRAINT IF EXISTS budget_transactions_item_user_fkey;
+ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_item_user_fkey
+  FOREIGN KEY (item_id, user_id) REFERENCES budget_items (id, user_id) ON DELETE SET NULL (item_id);
+ALTER TABLE reward_entries DROP CONSTRAINT IF EXISTS reward_entries_program_user_fkey;
+ALTER TABLE reward_entries ADD CONSTRAINT reward_entries_program_user_fkey
+  FOREIGN KEY (program_id, user_id) REFERENCES reward_programs (id, user_id) ON DELETE CASCADE;

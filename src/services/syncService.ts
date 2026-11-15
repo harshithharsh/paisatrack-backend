@@ -3,7 +3,7 @@ import { extractLiabilities, extractReportedTotals, normalizeHoldings, SNAPSHOT_
 import { logger } from '../logger.js';
 import type { PortfolioSource } from '../mcp/types.js';
 import type { Holding, NormalizationReport } from '../domain/types.js';
-import type { Repository, SyncRun, ToolInfo } from '../repositories/types.js';
+import type { SyncRun, ToolInfo, UserRepository } from '../repositories/types.js';
 import type { UpstoxClient, UpstoxHolding } from '../upstox/client.js';
 import { applyUpstoxCost } from '../upstox/normalize.js';
 
@@ -20,7 +20,7 @@ export class SyncService {
 
   constructor(
     private readonly source: PortfolioSource,
-    private readonly repo: Repository,
+    private readonly repo: UserRepository,
     private readonly options: { defaultCurrency: string; storeRawPayloads: boolean; upstox?: UpstoxClient },
   ) {}
 

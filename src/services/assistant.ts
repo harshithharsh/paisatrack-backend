@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
 import { monthOf } from '../domain/budget.js';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 import { accountSchema, checkTransaction, itemSchema, type BudgetRouter } from '../routes/budget.js';
 import type { AssistantModel } from '../routes/settings.js';
 
@@ -176,9 +176,9 @@ const txnBody = (t: { date: string; amount: number; categoryId: number; itemId: 
 class ToolError extends Error {}
 
 /** Runs the tools against this app's own data, collecting what changed. */
-function toolbox(repo: Repository, budget: BudgetRouter, changes: AssistantChange[], overview?: () => Promise<unknown>) {
+function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantChange[], overview?: () => Promise<unknown>) {
   type View = { categories: { id: number; name: string; kind: string; planned: number; actual: number; items: { id: number; name: string; planned: number; actual: number }[] }[]; accounts: { id: number | null; kind: string; name: string; currency: string; balance: number | null; balanceInr: number | null }[]; transactions: { id: number; date: string; amount: number; currency: string; foreignAmount: number | null; categoryId: number; itemId: number | null; account: { kind: string; name: string } | null; description: string | null }[]; totals: unknown; fx: unknown };
-  const viewOf = async (month: string) => (await budget.view(month)) as unknown as View;
+  const viewOf = async (month: string) => (await budget.view(repo, month)) as unknown as View;
   const names = async () => {
     const { categories, items } = await repo.getBudgetPlan();
     return { cat: new Map(categories.map((c) => [c.id, c.name])), line: new Map(items.map((i) => [i.id, i.name])) };
@@ -229,7 +229,7 @@ function toolbox(repo: Repository, budget: BudgetRouter, changes: AssistantChang
           date: i.date, amount: i.amount, currency: i.currency ?? 'INR', foreignAmount: i.foreign_amount ?? null, fxRate: i.fx_rate ?? null,
           categoryId: i.category_id, itemId: i.line_id ?? null, account: i.account ?? null, description: i.description ?? null,
         });
-        const saved = await repo.createBudgetTransaction(t as Parameters<Repository['createBudgetTransaction']>[0]);
+        const saved = await repo.createBudgetTransaction(t as Parameters<UserRepository['createBudgetTransaction']>[0]);
         changes.push({ summary: `Added ${await describe(saved)}`, undo: { method: 'DELETE', path: `/budget/transactions/${saved.id}` } });
         return saved;
       }
@@ -248,7 +248,7 @@ function toolbox(repo: Repository, budget: BudgetRouter, changes: AssistantChang
           ...(i.account !== undefined && { account: i.account }),
           ...(i.description !== undefined && { description: i.description }),
         });
-        const saved = await repo.updateBudgetTransaction(i.id, t as Parameters<Repository['updateBudgetTransaction']>[1]);
+        const saved = await repo.updateBudgetTransaction(i.id, t as Parameters<UserRepository['updateBudgetTransaction']>[1]);
         if (!saved) throw new ToolError(`No transaction ${i.id}`);
         changes.push({ summary: `Changed to ${await describe(saved)}`, undo: { method: 'PUT', path: `/budget/transactions/${i.id}`, body: original } });
         return saved;
@@ -321,7 +321,7 @@ export async function runAssistant({ create, model, notes, repo, budget, history
   create: CreateMessage;
   model: AssistantModel;
   notes: string;
-  repo: Repository;
+  repo: UserRepository;
   budget: BudgetRouter;
   history: MessageParam[];
   today?: Date;

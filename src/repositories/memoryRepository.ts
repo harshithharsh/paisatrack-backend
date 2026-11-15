@@ -5,11 +5,83 @@ import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiab
 import type { BudgetAccountInput, StoredBudgetAccount } from '../domain/budget.js';
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
 import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
-import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
+import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 
-/** In-memory Repository used by the unit tests. */
+/** Id counters shared by every user's store, so ids are unique across users as they are in PostgreSQL. */
+class Ids {
+  private next: Record<string, number> = {};
+  take(kind: string) {
+    this.next[kind] = (this.next[kind] ?? 0) + 1;
+    return this.next[kind];
+  }
+}
+
+/** In-memory Repository used by the unit tests: accounts, sessions and app secrets, plus one store per user. */
 export class MemoryRepository implements Repository {
   secrets = new Map<string, string>();
+  users: User[] = [];
+  sessions: { userId: number; tokenHash: string; expiresAt: number }[] = [];
+  private readonly ids = new Ids();
+  private readonly stores = new Map<number, MemoryUserRepository>();
+
+  async ping() {
+    return true;
+  }
+  forUser(userId: number) {
+    let store = this.stores.get(userId);
+    if (!store) this.stores.set(userId, (store = new MemoryUserRepository(userId, this.ids)));
+    return store;
+  }
+  async getSecret(key: string) {
+    return this.secrets.get(key) ?? null;
+  }
+  async setSecret(key: string, value: string) {
+    this.secrets.set(key, value);
+  }
+  async deleteSecrets(keys: string[]) {
+    keys.forEach((k) => this.secrets.delete(k));
+  }
+  async countUsers() {
+    return this.users.length;
+  }
+  async getUser(id: number) {
+    return this.users.find((u) => u.id === id) ?? null;
+  }
+  async findUserByEmail(email: string) {
+    return this.users.find((u) => u.email === email.toLowerCase()) ?? null;
+  }
+  async createUser(input: { name: string; email: string | null; passwordHash: string; passwordSalt: string }) {
+    const email = input.email?.toLowerCase() ?? null;
+    if (email && this.users.some((u) => u.email === email)) throw new Error('duplicate key value violates unique constraint');
+    const user: User = { ...input, email, id: this.ids.take('user'), createdAt: new Date().toISOString() };
+    this.users.push(user);
+    return user;
+  }
+  async setUserEmail(id: number, email: string) {
+    const user = this.users.find((u) => u.id === id);
+    if (!user) return null;
+    if (this.users.some((u) => u.id !== id && u.email === email.toLowerCase())) throw new Error('duplicate key value violates unique constraint');
+    user.email = email.toLowerCase();
+    return user;
+  }
+  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number) {
+    this.sessions.push({ userId, tokenHash, expiresAt });
+    const mine = this.sessions.filter((s) => s.userId === userId);
+    const drop = new Set(mine.slice(0, Math.max(0, mine.length - keep)));
+    this.sessions = this.sessions.filter((s) => !drop.has(s));
+  }
+  async findSession(tokenHash: string, now: number) {
+    const s = this.sessions.find((x) => x.tokenHash === tokenHash && x.expiresAt > now);
+    return s ? { userId: s.userId } : null;
+  }
+  async deleteSession(tokenHash: string) {
+    this.sessions = this.sessions.filter((s) => s.tokenHash !== tokenHash);
+  }
+}
+
+/** One user's data, held apart from everyone else's. */
+export class MemoryUserRepository implements UserRepository {
+  settings = new Map<string, string>();
   runs: SyncRun[] = [];
   snapshots: Snapshot[] = [];
   raw: { syncRunId: number; toolName: string; args: unknown; payload: unknown }[] = [];
@@ -21,20 +93,19 @@ export class MemoryRepository implements Repository {
   budgetTransactions: BudgetTransaction[] = [];
   budgetAccounts: StoredBudgetAccount[] = [];
   rewards: RewardProgram[] = [];
-  private nextRewardId = 1;
-  private nextRewardEntryId = 1;
-  private nextAccountId = 1;
-  private nextTxnId = 1;
-  private nextCatId = 1;
-  private nextItemId = 1;
-  private nextLiabilityId = 1;
-  private nextManualId = 1;
-  private nextGoalId = 1;
-
-  async ping() {
-    return true;
-  }
   private upstoxSnapshots: { fetchedAt: string; rows: unknown[] }[] = [];
+
+  constructor(readonly userId: number, private readonly ids: Ids) {}
+
+  async getSetting(key: string) {
+    return this.settings.get(key) ?? null;
+  }
+  async setSetting(key: string, value: string) {
+    this.settings.set(key, value);
+  }
+  async deleteSettings(keys: string[]) {
+    keys.forEach((k) => this.settings.delete(k));
+  }
   async saveUpstoxSnapshot(rows: unknown[]) {
     const s = { fetchedAt: new Date().toISOString(), rows: structuredClone(rows) };
     this.upstoxSnapshots.push(s);
@@ -43,22 +114,13 @@ export class MemoryRepository implements Repository {
   async latestUpstoxSnapshot() {
     return this.upstoxSnapshots.at(-1) ?? null;
   }
-  async getSecret(key: string) {
-    return this.secrets.get(key) ?? null;
-  }
-  async setSecret(key: string, value: string) {
-    this.secrets.set(key, value);
-  }
-  async deleteSecrets(keys: string[]) {
-    keys.forEach((k) => this.secrets.delete(k));
-  }
   async startSyncRun(dataSource: DataSource) {
-    const id = this.runs.length + 1;
+    const id = this.ids.take('syncRun');
     this.runs.push({ id, startedAt: new Date().toISOString(), finishedAt: null, status: 'running', dataSource,
       error: null, warnings: [], tools: [], report: null });
     return id;
   }
-  async finishSyncRun(id: number, r: Parameters<Repository['finishSyncRun']>[1]) {
+  async finishSyncRun(id: number, r: Parameters<UserRepository['finishSyncRun']>[1]) {
     const run = this.runs.find((x) => x.id === id)!;
     Object.assign(run, { ...r, error: r.error ?? null, report: r.report ?? null, finishedAt: new Date().toISOString() });
   }
@@ -94,7 +156,7 @@ export class MemoryRepository implements Repository {
   }
   async createGoal(g: GoalInput, b: GoalBaseline) {
     const now = new Date().toISOString();
-    const goal = { ...g, ...b, id: this.nextGoalId++, closedAt: null, closedAmount: null, enabled: true, createdAt: now, updatedAt: now };
+    const goal = { ...g, ...b, id: this.ids.take('goal'), closedAt: null, closedAmount: null, enabled: true, createdAt: now, updatedAt: now };
     this.goals.push(goal);
     return goal;
   }
@@ -130,7 +192,7 @@ export class MemoryRepository implements Repository {
   }
   async createManualInvestment(input: ManualInvestmentInput) {
     const now = new Date().toISOString();
-    const m = { ...input, id: this.nextManualId++, createdAt: now, updatedAt: now };
+    const m = { ...input, id: this.ids.take('manual'), createdAt: now, updatedAt: now };
     this.manual.push(m);
     return m;
   }
@@ -150,7 +212,7 @@ export class MemoryRepository implements Repository {
   }
   async createManualLiability(input: ManualLiabilityInput) {
     const now = new Date().toISOString();
-    const m = { ...input, id: this.nextLiabilityId++, createdAt: now, updatedAt: now };
+    const m = { ...input, id: this.ids.take('liability'), createdAt: now, updatedAt: now };
     this.liabilities.push(m);
     return m;
   }
@@ -175,13 +237,13 @@ export class MemoryRepository implements Repository {
     let items = 0;
     plan.categories.forEach((cat, ci) => {
       let c = this.budgetCategories.find((x) => x.name === cat.name);
-      if (!c) this.budgetCategories.push((c = { id: this.nextCatId++, name: cat.name, kind: cat.kind, position: ci }));
+      if (!c) this.budgetCategories.push((c = { id: this.ids.take('category'), name: cat.name, kind: cat.kind, position: ci }));
       Object.assign(c, { kind: cat.kind, position: ci });
       keepCats.add(c.id);
       cat.items.forEach((it, ii) => {
         let item = this.budgetItems.find((x) => x.categoryId === c!.id && x.name === it.name);
         if (item) kept++;
-        else this.budgetItems.push((item = { id: this.nextItemId++, categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii }));
+        else this.budgetItems.push((item = { id: this.ids.take('item'), categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii }));
         Object.assign(item, { planned: it.planned, note: it.note, position: ii });
         keepItems.add(item.id);
         items++;
@@ -197,7 +259,7 @@ export class MemoryRepository implements Repository {
   }
   async createBudgetCategory(input: { name: string; kind: BudgetKind }) {
     if (this.budgetCategories.some((c) => c.name === input.name)) throw new Error('duplicate key value violates unique constraint');
-    const c = { ...input, id: this.nextCatId++, position: Math.max(-1, ...this.budgetCategories.map((x) => x.position)) + 1 };
+    const c = { ...input, id: this.ids.take('category'), position: Math.max(-1, ...this.budgetCategories.map((x) => x.position)) + 1 };
     this.budgetCategories.push(c);
     return c;
   }
@@ -217,7 +279,7 @@ export class MemoryRepository implements Repository {
   }
   async createBudgetItem(categoryId: number, input: BudgetItemInput) {
     if (!this.budgetCategories.some((c) => c.id === categoryId)) return null;
-    const item = { ...input, id: this.nextItemId++, categoryId, position: this.budgetItems.filter((x) => x.categoryId === categoryId).length };
+    const item = { ...input, id: this.ids.take('item'), categoryId, position: this.budgetItems.filter((x) => x.categoryId === categoryId).length };
     this.budgetItems.push(item);
     return item;
   }
@@ -239,8 +301,8 @@ export class MemoryRepository implements Repository {
   async createRewardProgram(input: RewardProgramInput, startDate: string) {
     if (this.rewards.some((p) => p.name === input.name)) throw new Error('duplicate key value violates unique constraint');
     const p: RewardProgram = {
-      ...input, id: this.nextRewardId++, updatedAt: new Date().toISOString(),
-      history: [{ id: this.nextRewardEntryId++, date: startDate, points: input.points, note: 'Starting balance' }],
+      ...input, id: this.ids.take('reward'), updatedAt: new Date().toISOString(),
+      history: [{ id: this.ids.take('rewardEntry'), date: startDate, points: input.points, note: 'Starting balance' }],
     };
     this.rewards.push(p);
     return p;
@@ -249,7 +311,7 @@ export class MemoryRepository implements Repository {
     const p = this.rewards.find((x) => x.id === id);
     if (!p) return null;
     if (this.rewards.some((x) => x.id !== id && x.name === input.name)) throw new Error('duplicate key value violates unique constraint');
-    if (input.points !== p.points) p.history.unshift({ id: this.nextRewardEntryId++, date: today, points: input.points - p.points, note: 'Adjusted' });
+    if (input.points !== p.points) p.history.unshift({ id: this.ids.take('rewardEntry'), date: today, points: input.points - p.points, note: 'Adjusted' });
     Object.assign(p, input, { updatedAt: new Date().toISOString() });
     return p;
   }
@@ -264,7 +326,7 @@ export class MemoryRepository implements Repository {
     const next = applyEntry(p, entry);
     if (!next) return 'insufficient' as const;
     Object.assign(p, next, { updatedAt: new Date().toISOString() });
-    p.history.unshift({ id: this.nextRewardEntryId++, date: entry.date, points: entry.points, note: entry.note });
+    p.history.unshift({ id: this.ids.take('rewardEntry'), date: entry.date, points: entry.points, note: entry.note });
     p.history.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
     return p;
   }
@@ -274,7 +336,7 @@ export class MemoryRepository implements Repository {
   async createBudgetAccount(input: BudgetAccountInput & { referenceKey?: string | null }) {
     if (this.budgetAccounts.some((a) => a.kind === input.kind && a.name === input.name)) throw new Error('duplicate key value violates unique constraint');
     const a: StoredBudgetAccount = {
-      id: this.nextAccountId++, kind: input.kind, name: input.name, balance: input.balance, currency: input.currency ?? 'INR',
+      id: this.ids.take('account'), kind: input.kind, name: input.name, balance: input.balance, currency: input.currency ?? 'INR',
       balanceUpdatedAt: input.balance === null ? null : new Date().toISOString(), referenceKey: input.referenceKey ?? null,
       position: this.budgetAccounts.length,
     };
@@ -322,7 +384,7 @@ export class MemoryRepository implements Repository {
     return this.budgetTransactions.filter((t) => Date.parse(t.createdAt) > since);
   }
   async createBudgetTransaction(input: BudgetTransactionInput) {
-    const t = { ...input, id: this.nextTxnId++, createdAt: new Date().toISOString() };
+    const t = { ...input, id: this.ids.take('txn'), createdAt: new Date().toISOString() };
     this.budgetTransactions.push(t);
     return t;
   }

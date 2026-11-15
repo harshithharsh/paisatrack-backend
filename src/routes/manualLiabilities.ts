@@ -1,6 +1,6 @@
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { Repository } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 
 const isoDate = z
   .string()
@@ -18,11 +18,9 @@ export const manualLiabilitySchema = z.object({
   dueDate: isoDate.nullable().default(null),
 });
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
 /** CRUD for hand-entered debts. These are this app's own records; nothing is sent to INDmoney. */
-export function manualLiabilitiesRouter(repo: Repository): Router {
+export function manualLiabilitiesRouter(): Router {
   const r = Router();
   const notFound = (res: Response) => res.status(404).json({ error: { code: 'not_found', message: 'Liability not found' } });
   const invalid = (res: Response, err: z.ZodError) =>
@@ -32,15 +30,15 @@ export function manualLiabilitiesRouter(repo: Repository): Router {
     return Number.isInteger(id) && id > 0 ? id : null;
   };
 
-  r.get('/', wrap(async (_req, res) => res.json({ liabilities: await repo.listManualLiabilities() })));
+  r.get('/', wrap(async (_req, res, repo) => res.json({ liabilities: await repo.listManualLiabilities() })));
 
-  r.post('/', wrap(async (req, res) => {
+  r.post('/', wrap(async (req, res, repo) => {
     const parsed = manualLiabilitySchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     res.status(201).json(await repo.createManualLiability(parsed.data));
   }));
 
-  r.put('/:id', wrap(async (req, res) => {
+  r.put('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id) return notFound(res);
     const parsed = manualLiabilitySchema.safeParse(req.body);
@@ -49,7 +47,7 @@ export function manualLiabilitiesRouter(repo: Repository): Router {
     return updated ? res.json(updated) : notFound(res);
   }));
 
-  r.delete('/:id', wrap(async (req, res) => {
+  r.delete('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteManualLiability(id))) return notFound(res);
     res.status(204).end();

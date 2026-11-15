@@ -51,15 +51,62 @@ export interface PerformancePoint {
   financialInvested: number | null;
 }
 
-export interface Repository {
-  ping(): Promise<boolean>;
+/** The first account is the owner: the only one that can connect INDmoney and Upstox. */
+export const OWNER_ID = 1;
+
+/** A person with a login. The password itself is never stored: only a salted scrypt hash. */
+export interface User {
+  id: number;
+  name: string;
+  /** Lower-case. null only for the owner's login made before accounts had emails, until one is set. */
+  email: string | null;
+  passwordHash: string;
+  passwordSalt: string;
+  createdAt: string;
+}
+
+/** App-wide key-value secrets (the INDmoney OAuth state). Nothing personal lives here. */
+export interface SecretStore {
   getSecret(key: string): Promise<string | null>;
+  setSecret(key: string, value: string): Promise<void>;
+  deleteSecrets(keys: string[]): Promise<void>;
+}
+
+/**
+ * The app-wide repository: accounts, sessions and app secrets. It has no access to anyone's financial data;
+ * that goes through forUser(), which returns a repository bound to one user.
+ */
+export interface Repository extends SecretStore {
+  ping(): Promise<boolean>;
+  /** Everything one user owns. Every read and write is limited to that user. */
+  forUser(userId: number): UserRepository;
+
+  countUsers(): Promise<number>;
+  getUser(id: number): Promise<User | null>;
+  findUserByEmail(email: string): Promise<User | null>;
+  /** Throws on a duplicate email. */
+  createUser(input: { name: string; email: string | null; passwordHash: string; passwordSalt: string }): Promise<User>;
+  /** Throws on a duplicate email. */
+  setUserEmail(id: number, email: string): Promise<User | null>;
+
+  /** Stores a hash of the session token (never the token) and keeps only the user's newest `keep` sessions. */
+  createSession(userId: number, tokenHash: string, expiresAt: number, keep: number): Promise<void>;
+  /** The user a live session belongs to. */
+  findSession(tokenHash: string, now: number): Promise<{ userId: number } | null>;
+  deleteSession(tokenHash: string): Promise<void>;
+}
+
+/** One user's data. Ids belonging to other users behave as if they did not exist. */
+export interface UserRepository {
+  readonly userId: number;
+  /** This user's own settings (assistant provider, keys, notes, hidden holdings, loan statuses, the brief). */
+  getSetting(key: string): Promise<string | null>;
+  setSetting(key: string, value: string): Promise<void>;
+  deleteSettings(keys: string[]): Promise<void>;
+
   /** Upstox holdings stored by a one-time sync; the latest copy is what syncs use. */
   saveUpstoxSnapshot(rows: unknown[]): Promise<{ fetchedAt: string }>;
   latestUpstoxSnapshot(): Promise<{ fetchedAt: string; rows: unknown[] } | null>;
-  setSecret(key: string, value: string): Promise<void>;
-  deleteSecrets(keys: string[]): Promise<void>;
-
   startSyncRun(dataSource: DataSource): Promise<number>;
   finishSyncRun(
     id: number,

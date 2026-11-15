@@ -8,7 +8,7 @@ import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiab
 import type {
   AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
 } from '../domain/budget.js';
-import type { PerformancePoint, Repository, Snapshot, SyncRun } from './types.js';
+import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : v ? String(v) : null);
@@ -151,6 +151,18 @@ function toManual(r: Record<string, unknown>): ManualInvestment {
   };
 }
 
+function toUser(r: Record<string, unknown>): User {
+  return {
+    id: r.id as number,
+    name: r.name as string,
+    email: (r.email as string) ?? null,
+    passwordHash: r.password_hash as string,
+    passwordSalt: r.password_salt as string,
+    createdAt: iso(r.created_at)!,
+  };
+}
+
+/** Accounts, sessions and app secrets. Financial data is only reachable through forUser(). */
 export class PgRepository implements Repository {
   constructor(private readonly pool: pg.Pool) {}
 
@@ -163,14 +175,8 @@ export class PgRepository implements Repository {
     }
   }
 
-  async saveUpstoxSnapshot(rows: unknown[]) {
-    const { rows: r } = await this.pool.query('INSERT INTO upstox_snapshots (rows) VALUES ($1) RETURNING fetched_at', [JSON.stringify(rows)]);
-    return { fetchedAt: new Date(r[0].fetched_at).toISOString() };
-  }
-
-  async latestUpstoxSnapshot() {
-    const { rows } = await this.pool.query('SELECT fetched_at, rows FROM upstox_snapshots ORDER BY fetched_at DESC, id DESC LIMIT 1');
-    return rows[0] ? { fetchedAt: new Date(rows[0].fetched_at).toISOString(), rows: rows[0].rows as unknown[] } : null;
+  forUser(userId: number): UserRepository {
+    return new PgUserRepository(this.pool, userId);
   }
 
   async getSecret(key: string) {
@@ -190,26 +196,113 @@ export class PgRepository implements Repository {
     await this.pool.query('DELETE FROM oauth_secrets WHERE key = ANY($1)', [keys]);
   }
 
+  async countUsers() {
+    const { rows } = await this.pool.query('SELECT COUNT(*)::int AS n FROM users');
+    return rows[0].n as number;
+  }
+
+  async getUser(id: number) {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE id = $1', [id]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async findUserByEmail(email: string) {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async createUser(u: { name: string; email: string | null; passwordHash: string; passwordSalt: string }) {
+    const { rows } = await this.pool.query(
+      'INSERT INTO users (name, email, password_hash, password_salt) VALUES ($1, $2, $3, $4) RETURNING *',
+      [u.name, u.email?.toLowerCase() ?? null, u.passwordHash, u.passwordSalt],
+    );
+    return toUser(rows[0]);
+  }
+
+  async setUserEmail(id: number, email: string) {
+    const { rows } = await this.pool.query('UPDATE users SET email = $2 WHERE id = $1 RETURNING *', [id, email.toLowerCase()]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number) {
+    await this.pool.query('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, to_timestamp($3::double precision / 1000))', [tokenHash, userId, expiresAt]);
+    // Keep the user's newest sessions, and clear out expired ones while we are here.
+    await this.pool.query(
+      `DELETE FROM sessions WHERE expires_at <= now() OR (user_id = $1 AND token_hash NOT IN (
+         SELECT token_hash FROM sessions WHERE user_id = $1 ORDER BY created_at DESC, token_hash LIMIT $2))`,
+      [userId, keep],
+    );
+  }
+
+  async findSession(tokenHash: string, now: number) {
+    const { rows } = await this.pool.query(
+      'SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > to_timestamp($2::double precision / 1000)',
+      [tokenHash, now],
+    );
+    return rows[0] ? { userId: rows[0].user_id as number } : null;
+  }
+
+  async deleteSession(tokenHash: string) {
+    await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+  }
+}
+
+/** One user's data: every statement here is limited to `uid`. */
+class PgUserRepository implements UserRepository {
+  constructor(private readonly pool: pg.Pool, private readonly uid: number) {}
+
+  get userId() {
+    return this.uid;
+  }
+
+  async getSetting(key: string) {
+    const { rows } = await this.pool.query('SELECT value FROM user_settings WHERE user_id = $1 AND key = $2', [this.uid, key]);
+    return rows[0]?.value ?? null;
+  }
+
+  async setSetting(key: string, value: string) {
+    await this.pool.query(
+      `INSERT INTO user_settings (user_id, key, value) VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [this.uid, key, value],
+    );
+  }
+
+  async deleteSettings(keys: string[]) {
+    await this.pool.query('DELETE FROM user_settings WHERE user_id = $1 AND key = ANY($2)', [this.uid, keys]);
+  }
+
+  async saveUpstoxSnapshot(rows: unknown[]) {
+    const { rows: r } = await this.pool.query('INSERT INTO upstox_snapshots (rows, user_id) VALUES ($1, $2) RETURNING fetched_at', [JSON.stringify(rows), this.uid]);
+    return { fetchedAt: new Date(r[0].fetched_at).toISOString() };
+  }
+
+  async latestUpstoxSnapshot() {
+    const { rows } = await this.pool.query('SELECT fetched_at, rows FROM upstox_snapshots WHERE user_id = $1 ORDER BY fetched_at DESC, id DESC LIMIT 1', [this.uid]);
+    return rows[0] ? { fetchedAt: new Date(rows[0].fetched_at).toISOString(), rows: rows[0].rows as unknown[] } : null;
+  }
+
   async startSyncRun(dataSource: DataSource) {
     const { rows } = await this.pool.query(
-      `INSERT INTO sync_runs (status, data_source) VALUES ('running', $1) RETURNING id`,
-      [dataSource],
+      `INSERT INTO sync_runs (status, data_source, user_id) VALUES ('running', $1, $2) RETURNING id`,
+      [dataSource, this.uid],
     );
     return rows[0].id as number;
   }
 
-  async finishSyncRun(id: number, r: Parameters<Repository['finishSyncRun']>[1]) {
+  async finishSyncRun(id: number, r: Parameters<UserRepository['finishSyncRun']>[1]) {
     await this.pool.query(
       `UPDATE sync_runs SET status = $2, error = $3, warnings = $4, tools = $5, report = $6, finished_at = now()
-       WHERE id = $1`,
-      [id, r.status, r.error ?? null, JSON.stringify(r.warnings), JSON.stringify(r.tools), r.report ? JSON.stringify(r.report) : null],
+       WHERE id = $1 AND user_id = $7`,
+      [id, r.status, r.error ?? null, JSON.stringify(r.warnings), JSON.stringify(r.tools), r.report ? JSON.stringify(r.report) : null, this.uid],
     );
   }
 
   async saveRawPayload(syncRunId: number, toolName: string, args: unknown, payload: unknown) {
     await this.pool.query(
-      'INSERT INTO raw_payloads (sync_run_id, tool_name, arguments, payload) VALUES ($1, $2, $3, $4)',
-      [syncRunId, toolName, JSON.stringify(args ?? {}), JSON.stringify(payload ?? null)],
+      `INSERT INTO raw_payloads (sync_run_id, tool_name, arguments, payload, user_id)
+       SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM sync_runs WHERE id = $1 AND user_id = $5)`,
+      [syncRunId, toolName, JSON.stringify(args ?? {}), JSON.stringify(payload ?? null), this.uid],
     );
   }
 
@@ -218,19 +311,20 @@ export class PgRepository implements Repository {
     try {
       await client.query('BEGIN');
       const { rows } = await client.query(
-        `INSERT INTO portfolio_snapshots (sync_run_id, captured_at, data_source, summary, allocation, liabilities)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        `INSERT INTO portfolio_snapshots (sync_run_id, captured_at, data_source, summary, allocation, liabilities, user_id)
+         SELECT $1, $2, $3, $4, $5, $6, $7 WHERE EXISTS (SELECT 1 FROM sync_runs WHERE id = $1 AND user_id = $7) RETURNING id`,
         [s.syncRunId, s.capturedAt, s.dataSource, JSON.stringify(s.summary), JSON.stringify(s.allocation),
-          s.liabilities ? JSON.stringify(s.liabilities) : null],
+          s.liabilities ? JSON.stringify(s.liabilities) : null, this.uid],
       );
+      if (!rows[0]) throw new Error(`Sync run ${s.syncRunId} not found`);
       const snapshotId = rows[0].id;
       for (const h of s.holdings) {
         await client.query(
           `INSERT INTO holdings (snapshot_id, holding_key, asset_name, asset_type, symbol, broker, currency,
-             currency_assumed, quantity, invested_amount, current_value, profit_loss, return_pct, day_change, source)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+             currency_assumed, quantity, invested_amount, current_value, profit_loss, return_pct, day_change, source, user_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
           [snapshotId, h.id, h.assetName, h.assetType, h.symbol, h.broker, h.currency, h.currencyAssumed,
-            h.quantity, h.investedAmount, h.currentValue, h.profitLoss, h.returnPct, h.dayChange ?? null, h.source ?? null],
+            h.quantity, h.investedAmount, h.currentValue, h.profitLoss, h.returnPct, h.dayChange ?? null, h.source ?? null, this.uid],
         );
       }
       await client.query('COMMIT');
@@ -243,26 +337,26 @@ export class PgRepository implements Repository {
   }
 
   async latestSyncRun(dataSource: DataSource) {
-    const { rows } = await this.pool.query('SELECT * FROM sync_runs WHERE data_source = $1 ORDER BY id DESC LIMIT 1', [dataSource]);
+    const { rows } = await this.pool.query('SELECT * FROM sync_runs WHERE data_source = $1 AND user_id = $2 ORDER BY id DESC LIMIT 1', [dataSource, this.uid]);
     return rows[0] ? toSyncRun(rows[0]) : null;
   }
 
   async lastSuccessfulSync(dataSource: DataSource) {
     const { rows } = await this.pool.query(
-      `SELECT * FROM sync_runs WHERE data_source = $1 AND status IN ('success', 'partial') ORDER BY id DESC LIMIT 1`,
-      [dataSource],
+      `SELECT * FROM sync_runs WHERE data_source = $1 AND user_id = $2 AND status IN ('success', 'partial') ORDER BY id DESC LIMIT 1`,
+      [dataSource, this.uid],
     );
     return rows[0] ? toSyncRun(rows[0]) : null;
   }
 
   async latestSnapshot(dataSource: DataSource): Promise<Snapshot | null> {
     const { rows } = await this.pool.query(
-      'SELECT * FROM portfolio_snapshots WHERE data_source = $1 ORDER BY id DESC LIMIT 1',
-      [dataSource],
+      'SELECT * FROM portfolio_snapshots WHERE data_source = $1 AND user_id = $2 ORDER BY id DESC LIMIT 1',
+      [dataSource, this.uid],
     );
     const s = rows[0];
     if (!s) return null;
-    const h = await this.pool.query('SELECT * FROM holdings WHERE snapshot_id = $1 ORDER BY current_value DESC NULLS LAST', [s.id]);
+    const h = await this.pool.query('SELECT * FROM holdings WHERE snapshot_id = $1 AND user_id = $2 ORDER BY current_value DESC NULLS LAST', [s.id, this.uid]);
     const holdings: Holding[] = h.rows.map((r) => ({
       id: r.holding_key,
       assetName: r.asset_name,
@@ -292,9 +386,9 @@ export class PgRepository implements Repository {
 
   async performanceHistory(dataSource: DataSource, limit = 365): Promise<PerformancePoint[]> {
     const { rows } = await this.pool.query(
-      `SELECT captured_at, summary, allocation FROM portfolio_snapshots WHERE data_source = $1
+      `SELECT captured_at, summary, allocation FROM portfolio_snapshots WHERE data_source = $1 AND user_id = $3
        ORDER BY captured_at DESC LIMIT $2`,
-      [dataSource, limit],
+      [dataSource, limit, this.uid],
     );
     return rows.reverse().map((r) => ({
       capturedAt: iso(r.captured_at)!,
@@ -306,16 +400,16 @@ export class PgRepository implements Repository {
   }
 
   async listGoals() {
-    const { rows } = await this.pool.query(`SELECT ${GOAL_COLUMNS} FROM goals ORDER BY target_date, id`);
+    const { rows } = await this.pool.query(`SELECT ${GOAL_COLUMNS} FROM goals WHERE user_id = $1 ORDER BY target_date, id`, [this.uid]);
     return rows.map(toGoal);
   }
 
   async createGoal(g: GoalInput, b: GoalBaseline) {
     const { rows } = await this.pool.query(
-      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date, kind, liabilities, budget_item_ids)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${GOAL_COLUMNS}`,
+      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date, kind, liabilities, budget_item_ids, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ${GOAL_COLUMNS}`,
       [g.name, g.targetAmount, g.targetDate, g.assetTypes, JSON.stringify(g.holdings), b.startAmount, b.startDate,
-        g.kind, JSON.stringify(g.liabilities), g.budgetItemIds],
+        g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid],
     );
     return toGoal(rows[0]);
   }
@@ -327,15 +421,15 @@ export class PgRepository implements Repository {
          start_amount = CASE WHEN $6::boolean THEN $7::numeric ELSE start_amount END,
          start_date = CASE WHEN $6::boolean THEN $8::date ELSE start_date END,
          updated_at = now()
-       WHERE id = $1 RETURNING ${GOAL_COLUMNS}`,
+       WHERE id = $1 AND user_id = $13 RETURNING ${GOAL_COLUMNS}`,
       [id, g.name, g.targetAmount, g.targetDate, g.assetTypes, b !== undefined, b?.startAmount ?? null, b?.startDate ?? null,
-        JSON.stringify(g.holdings), g.kind, JSON.stringify(g.liabilities), g.budgetItemIds],
+        JSON.stringify(g.holdings), g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid],
     );
     return rows[0] ? toGoal(rows[0]) : null;
   }
 
   async deleteGoal(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM goals WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM goals WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
@@ -343,30 +437,30 @@ export class PgRepository implements Repository {
     const { rows } = await this.pool.query(
       `UPDATE goals SET closed_at = CASE WHEN $2::boolean THEN now() ELSE NULL END,
          closed_amount = $3::numeric, updated_at = now()
-       WHERE id = $1 RETURNING ${GOAL_COLUMNS}`,
-      [id, closed !== null, closed?.closedAmount ?? null],
+       WHERE id = $1 AND user_id = $4 RETURNING ${GOAL_COLUMNS}`,
+      [id, closed !== null, closed?.closedAmount ?? null, this.uid],
     );
     return rows[0] ? toGoal(rows[0]) : null;
   }
 
   async setGoalEnabled(id: number, enabled: boolean) {
     const { rows } = await this.pool.query(
-      `UPDATE goals SET enabled = $2, updated_at = now() WHERE id = $1 RETURNING ${GOAL_COLUMNS}`,
-      [id, enabled],
+      `UPDATE goals SET enabled = $2, updated_at = now() WHERE id = $1 AND user_id = $3 RETURNING ${GOAL_COLUMNS}`,
+      [id, enabled, this.uid],
     );
     return rows[0] ? toGoal(rows[0]) : null;
   }
 
   async listManualInvestments() {
-    const { rows } = await this.pool.query('SELECT * FROM manual_investments ORDER BY current_value DESC, id');
+    const { rows } = await this.pool.query('SELECT * FROM manual_investments WHERE user_id = $1 ORDER BY current_value DESC, id', [this.uid]);
     return rows.map(toManual);
   }
 
   async createManualInvestment(m: ManualInvestmentInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue],
+      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid],
     );
     return toManual(rows[0]);
   }
@@ -374,26 +468,26 @@ export class PgRepository implements Repository {
   async updateManualInvestment(id: number, m: ManualInvestmentInput) {
     const { rows } = await this.pool.query(
       `UPDATE manual_investments SET name = $2, asset_type = $3, quantity = $4, invested_amount = $5,
-         current_value = $6, updated_at = now() WHERE id = $1 RETURNING *`,
-      [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue],
+         current_value = $6, updated_at = now() WHERE id = $1 AND user_id = $7 RETURNING *`,
+      [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid],
     );
     return rows[0] ? toManual(rows[0]) : null;
   }
 
   async deleteManualInvestment(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM manual_investments WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM manual_investments WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
   async listManualLiabilities() {
-    const { rows } = await this.pool.query(`SELECT ${LIABILITY_COLUMNS} FROM manual_liabilities ORDER BY amount DESC, id`);
+    const { rows } = await this.pool.query(`SELECT ${LIABILITY_COLUMNS} FROM manual_liabilities WHERE user_id = $1 ORDER BY amount DESC, id`, [this.uid]);
     return rows.map(toManualLiability);
   }
 
   async createManualLiability(m: ManualLiabilityInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO manual_liabilities (name, kind, lender, amount, due_date) VALUES ($1, $2, $3, $4, $5) RETURNING ${LIABILITY_COLUMNS}`,
-      [m.name, m.kind, m.lender, m.amount, m.dueDate],
+      `INSERT INTO manual_liabilities (name, kind, lender, amount, due_date, user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${LIABILITY_COLUMNS}`,
+      [m.name, m.kind, m.lender, m.amount, m.dueDate, this.uid],
     );
     return toManualLiability(rows[0]);
   }
@@ -401,21 +495,21 @@ export class PgRepository implements Repository {
   async updateManualLiability(id: number, m: ManualLiabilityInput) {
     const { rows } = await this.pool.query(
       `UPDATE manual_liabilities SET name = $2, kind = $3, lender = $4, amount = $5, due_date = $6, updated_at = now()
-       WHERE id = $1 RETURNING ${LIABILITY_COLUMNS}`,
-      [id, m.name, m.kind, m.lender, m.amount, m.dueDate],
+       WHERE id = $1 AND user_id = $7 RETURNING ${LIABILITY_COLUMNS}`,
+      [id, m.name, m.kind, m.lender, m.amount, m.dueDate, this.uid],
     );
     return rows[0] ? toManualLiability(rows[0]) : null;
   }
 
   async deleteManualLiability(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM manual_liabilities WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM manual_liabilities WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
   async getBudgetPlan() {
     const [c, it] = await Promise.all([
-      this.pool.query('SELECT id, name, kind, position FROM budget_categories ORDER BY position, id'),
-      this.pool.query('SELECT * FROM budget_items ORDER BY position, id'),
+      this.pool.query('SELECT id, name, kind, position FROM budget_categories WHERE user_id = $1 ORDER BY position, id', [this.uid]),
+      this.pool.query('SELECT * FROM budget_items WHERE user_id = $1 ORDER BY position, id', [this.uid]),
     ]);
     return { categories: c.rows as BudgetCategory[], items: it.rows.map(toBudgetItem) };
   }
@@ -430,18 +524,18 @@ export class PgRepository implements Repository {
       let items = 0;
       for (const [ci, cat] of plan.categories.entries()) {
         const { rows } = await client.query(
-          `INSERT INTO budget_categories (name, kind, position) VALUES ($1, $2, $3)
-           ON CONFLICT (name) DO UPDATE SET kind = EXCLUDED.kind, position = EXCLUDED.position RETURNING id`,
-          [cat.name, cat.kind, ci],
+          `INSERT INTO budget_categories (name, kind, position, user_id) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (user_id, name) DO UPDATE SET kind = EXCLUDED.kind, position = EXCLUDED.position RETURNING id`,
+          [cat.name, cat.kind, ci, this.uid],
         );
         const catId = rows[0].id as number;
         keepCatIds.push(catId);
         for (const [ii, item] of cat.items.entries()) {
           const res = await client.query(
-            `INSERT INTO budget_items (category_id, name, planned, note, position) VALUES ($1, $2, $3, $4, $5)
+            `INSERT INTO budget_items (category_id, name, planned, note, position, user_id) VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (category_id, name) DO UPDATE SET planned = EXCLUDED.planned, note = EXCLUDED.note, position = EXCLUDED.position
              RETURNING id, (xmax <> 0) AS existed`,
-            [catId, item.name, item.planned, item.note, ii],
+            [catId, item.name, item.planned, item.note, ii, this.uid],
           );
           keepItemIds.push(res.rows[0].id);
           if (res.rows[0].existed) kept++;
@@ -449,7 +543,7 @@ export class PgRepository implements Repository {
         }
       }
       // Only categories in the file lose lines that are no longer in it; categories added in the app stay as they are.
-      const removed = await client.query('DELETE FROM budget_items WHERE category_id = ANY($1) AND NOT (id = ANY($2))', [keepCatIds, keepItemIds]);
+      const removed = await client.query('DELETE FROM budget_items WHERE user_id = $3 AND category_id = ANY($1) AND NOT (id = ANY($2))', [keepCatIds, keepItemIds, this.uid]);
       await client.query('COMMIT');
       return { categories: plan.categories.length, items, kept, removed: removed.rowCount ?? 0 };
     } catch (err) {
@@ -462,84 +556,85 @@ export class PgRepository implements Repository {
 
   async createBudgetCategory(input: { name: string; kind: BudgetKind }) {
     const { rows } = await this.pool.query(
-      `INSERT INTO budget_categories (name, kind, position)
-       SELECT $1, $2, COALESCE(MAX(position) + 1, 0) FROM budget_categories
+      `INSERT INTO budget_categories (name, kind, position, user_id)
+       SELECT $1, $2, COALESCE(MAX(position) + 1, 0), $3 FROM budget_categories WHERE user_id = $3
        RETURNING id, name, kind, position`,
-      [input.name, input.kind],
+      [input.name, input.kind, this.uid],
     );
     return rows[0] as BudgetCategory;
   }
 
   async updateBudgetCategory(id: number, input: { name: string; kind: BudgetKind }) {
     const { rows } = await this.pool.query(
-      'UPDATE budget_categories SET name = $2, kind = $3 WHERE id = $1 RETURNING id, name, kind, position',
-      [id, input.name, input.kind],
+      'UPDATE budget_categories SET name = $2, kind = $3 WHERE id = $1 AND user_id = $4 RETURNING id, name, kind, position',
+      [id, input.name, input.kind, this.uid],
     );
     return (rows[0] as BudgetCategory) ?? null;
   }
 
   async deleteBudgetCategory(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM budget_categories WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM budget_categories WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
   async createBudgetItem(categoryId: number, input: BudgetItemInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO budget_items (category_id, name, planned, note, position)
-       SELECT $1, $2, $3, $4, COALESCE(MAX(position) + 1, 0) FROM budget_items WHERE category_id = $1
+      `INSERT INTO budget_items (category_id, name, planned, note, position, user_id)
+       SELECT c.id, $2, $3, $4, (SELECT COALESCE(MAX(position) + 1, 0) FROM budget_items WHERE category_id = c.id), c.user_id
+       FROM budget_categories c WHERE c.id = $1 AND c.user_id = $5
        RETURNING *`,
-      [categoryId, input.name, input.planned, input.note],
+      [categoryId, input.name, input.planned, input.note, this.uid],
     );
     return rows[0] ? toBudgetItem(rows[0]) : null;
   }
 
   async updateBudgetItem(id: number, input: BudgetItemInput) {
     const { rows } = await this.pool.query(
-      'UPDATE budget_items SET name = $2, planned = $3, note = $4 WHERE id = $1 RETURNING *',
-      [id, input.name, input.planned, input.note],
+      'UPDATE budget_items SET name = $2, planned = $3, note = $4 WHERE id = $1 AND user_id = $5 RETURNING *',
+      [id, input.name, input.planned, input.note, this.uid],
     );
     return rows[0] ? toBudgetItem(rows[0]) : null;
   }
 
   async deleteBudgetItem(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM budget_items WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM budget_items WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
   async listBudgetTransactions(month: string) {
     const { rows } = await this.pool.query(
       `SELECT ${TXN_COLUMNS} FROM budget_transactions
-       WHERE txn_date >= to_date($1, 'YYYY-MM') AND txn_date < to_date($1, 'YYYY-MM') + interval '1 month'
+       WHERE user_id = $2 AND txn_date >= to_date($1, 'YYYY-MM') AND txn_date < to_date($1, 'YYYY-MM') + interval '1 month'
        ORDER BY txn_date DESC, id DESC`,
-      [month],
+      [month, this.uid],
     );
     return rows.map(toTransaction);
   }
 
   async getBudgetTransaction(id: number) {
-    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE id = $1`, [id]);
+    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE id = $1 AND user_id = $2`, [id, this.uid]);
     return rows[0] ? toTransaction(rows[0]) : null;
   }
 
   async listBudgetTransactionsCreatedAfter(at: string) {
-    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE created_at > $1::timestamptz`, [at]);
+    const { rows } = await this.pool.query(`SELECT ${TXN_COLUMNS} FROM budget_transactions WHERE user_id = $2 AND created_at > $1::timestamptz`, [at, this.uid]);
     return rows.map(toTransaction);
   }
 
   async budgetLineHistory(itemId: number) {
     const { rows } = await this.pool.query(
       `SELECT to_char(txn_date, 'YYYY-MM') AS month, SUM(amount) AS amount, COUNT(*)::int AS count
-       FROM budget_transactions WHERE item_id = $1 GROUP BY 1 ORDER BY 1`,
-      [itemId],
+       FROM budget_transactions WHERE item_id = $1 AND user_id = $2 GROUP BY 1 ORDER BY 1`,
+      [itemId, this.uid],
     );
     return rows.map((r) => ({ month: r.month as string, amount: Math.round(Number(r.amount) * 100) / 100, count: r.count as number }));
   }
 
   async createBudgetTransaction(t: BudgetTransactionInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO budget_transactions (txn_date, amount, category_id, item_id, account_kind, account_name, description, currency, foreign_amount, fx_rate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${TXN_COLUMNS}`,
-      [t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate],
+      `INSERT INTO budget_transactions (txn_date, amount, category_id, item_id, account_kind, account_name, description, currency, foreign_amount, fx_rate, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ${TXN_COLUMNS}`,
+      [t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate, this.uid],
     );
     return toTransaction(rows[0]);
   }
@@ -548,26 +643,26 @@ export class PgRepository implements Repository {
     const { rows } = await this.pool.query(
       `UPDATE budget_transactions SET txn_date = $2, amount = $3, category_id = $4, item_id = $5, account_kind = $6, account_name = $7, description = $8,
          currency = $9, foreign_amount = $10, fx_rate = $11
-       WHERE id = $1 RETURNING ${TXN_COLUMNS}`,
-      [id, t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate],
+       WHERE id = $1 AND user_id = $12 RETURNING ${TXN_COLUMNS}`,
+      [id, t.date, t.amount, t.categoryId, t.itemId, t.account?.kind ?? null, t.account?.name ?? null, t.description, t.currency, t.foreignAmount, t.fxRate, this.uid],
     );
     return rows[0] ? toTransaction(rows[0]) : null;
   }
 
   async listRewardPrograms() {
     const [programs, entries] = await Promise.all([
-      this.pool.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs ORDER BY position, id`),
+      this.pool.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE user_id = $1 ORDER BY position, id`, [this.uid]),
       this.pool.query(`SELECT id, program_id, to_char(entry_date, 'YYYY-MM-DD') AS entry_date, points, note FROM reward_entries
-                       ORDER BY entry_date DESC, id DESC`),
+                       WHERE user_id = $1 ORDER BY entry_date DESC, id DESC`, [this.uid]),
     ]);
     return programs.rows.map((r) => toReward(r, entries.rows.filter((e) => e.program_id === r.id)));
   }
 
   private async rewardById(client: pg.Pool, id: number) {
     const [p, e] = await Promise.all([
-      client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1`, [id]),
+      client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1 AND user_id = $2`, [id, this.uid]),
       client.query(`SELECT id, program_id, to_char(entry_date, 'YYYY-MM-DD') AS entry_date, points, note FROM reward_entries
-                    WHERE program_id = $1 ORDER BY entry_date DESC, id DESC`, [id]),
+                    WHERE program_id = $1 AND user_id = $2 ORDER BY entry_date DESC, id DESC`, [id, this.uid]),
     ]);
     return p.rows[0] ? toReward(p.rows[0], e.rows) : null;
   }
@@ -577,12 +672,12 @@ export class PgRepository implements Repository {
     try {
       await client.query('BEGIN');
       const { rows } = await client.query(
-        `INSERT INTO reward_programs (name, points, value_inr, expires_on, position)
-         SELECT $1, $2, $3, $4, COALESCE(MAX(position) + 1, 0) FROM reward_programs RETURNING id`,
-        [input.name, input.points, input.value, input.expiresOn],
+        `INSERT INTO reward_programs (name, points, value_inr, expires_on, position, user_id)
+         SELECT $1, $2, $3, $4, COALESCE(MAX(position) + 1, 0), $5 FROM reward_programs WHERE user_id = $5 RETURNING id`,
+        [input.name, input.points, input.value, input.expiresOn, this.uid],
       );
-      await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, 'Starting balance')`,
-        [rows[0].id, startDate, input.points]);
+      await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note, user_id) VALUES ($1, $2, $3, 'Starting balance', $4)`,
+        [rows[0].id, startDate, input.points, this.uid]);
       await client.query('COMMIT');
       return (await this.rewardById(this.pool, rows[0].id))!;
     } catch (err) {
@@ -597,18 +692,18 @@ export class PgRepository implements Repository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const before = await client.query('SELECT points FROM reward_programs WHERE id = $1 FOR UPDATE', [id]);
+      const before = await client.query('SELECT points FROM reward_programs WHERE id = $1 AND user_id = $2 FOR UPDATE', [id, this.uid]);
       if (!before.rowCount) {
         await client.query('ROLLBACK');
         return null;
       }
       const diff = input.points - Number(before.rows[0].points);
       await client.query(
-        'UPDATE reward_programs SET name = $2, points = $3, value_inr = $4, expires_on = $5, updated_at = now() WHERE id = $1',
-        [id, input.name, input.points, input.value, input.expiresOn],
+        'UPDATE reward_programs SET name = $2, points = $3, value_inr = $4, expires_on = $5, updated_at = now() WHERE id = $1 AND user_id = $6',
+        [id, input.name, input.points, input.value, input.expiresOn, this.uid],
       );
       if (diff !== 0) {
-        await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, 'Adjusted')`, [id, today, diff]);
+        await client.query(`INSERT INTO reward_entries (program_id, entry_date, points, note, user_id) VALUES ($1, $2, $3, 'Adjusted', $4)`, [id, today, diff, this.uid]);
       }
       await client.query('COMMIT');
       return this.rewardById(this.pool, id);
@@ -621,7 +716,7 @@ export class PgRepository implements Repository {
   }
 
   async deleteRewardProgram(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM reward_programs WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM reward_programs WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
@@ -629,7 +724,7 @@ export class PgRepository implements Repository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const cur = await client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1 FOR UPDATE`, [programId]);
+      const cur = await client.query(`SELECT ${REWARD_COLUMNS} FROM reward_programs WHERE id = $1 AND user_id = $2 FOR UPDATE`, [programId, this.uid]);
       if (!cur.rowCount) {
         await client.query('ROLLBACK');
         return null;
@@ -639,10 +734,10 @@ export class PgRepository implements Repository {
         await client.query('ROLLBACK');
         return 'insufficient' as const;
       }
-      await client.query('UPDATE reward_programs SET points = $2, value_inr = $3, expires_on = $4, updated_at = now() WHERE id = $1',
-        [programId, next.points, next.value, next.expiresOn]);
-      await client.query('INSERT INTO reward_entries (program_id, entry_date, points, note) VALUES ($1, $2, $3, $4)',
-        [programId, entry.date, entry.points, entry.note]);
+      await client.query('UPDATE reward_programs SET points = $2, value_inr = $3, expires_on = $4, updated_at = now() WHERE id = $1 AND user_id = $5',
+        [programId, next.points, next.value, next.expiresOn, this.uid]);
+      await client.query('INSERT INTO reward_entries (program_id, entry_date, points, note, user_id) VALUES ($1, $2, $3, $4, $5)',
+        [programId, entry.date, entry.points, entry.note, this.uid]);
       await client.query('COMMIT');
       return this.rewardById(this.pool, programId);
     } catch (err) {
@@ -654,16 +749,17 @@ export class PgRepository implements Repository {
   }
 
   async listBudgetAccounts() {
-    const { rows } = await this.pool.query(`SELECT ${ACCOUNT_COLUMNS} FROM budget_accounts ORDER BY position, id`);
+    const { rows } = await this.pool.query(`SELECT ${ACCOUNT_COLUMNS} FROM budget_accounts WHERE user_id = $1 ORDER BY position, id`, [this.uid]);
     return rows.map(toAccount);
   }
 
   async createBudgetAccount(a: BudgetAccountInput & { referenceKey?: string | null }) {
     const { rows } = await this.pool.query(
-      `INSERT INTO budget_accounts (kind, name, balance, balance_updated_at, reference_key, position, currency)
-       SELECT $1, $2, $3, CASE WHEN $3::numeric IS NULL THEN NULL ELSE now() END, $4, COALESCE(MAX(position) + 1, 0), $5 FROM budget_accounts
+      `INSERT INTO budget_accounts (kind, name, balance, balance_updated_at, reference_key, position, currency, user_id)
+       SELECT $1, $2, $3, CASE WHEN $3::numeric IS NULL THEN NULL ELSE now() END, $4, COALESCE(MAX(position) + 1, 0), $5, $6
+       FROM budget_accounts WHERE user_id = $6
        RETURNING ${ACCOUNT_COLUMNS}`,
-      [a.kind, a.name, a.balance, a.referenceKey ?? null, a.currency],
+      [a.kind, a.name, a.balance, a.referenceKey ?? null, a.currency, this.uid],
     );
     return toAccount(rows[0]);
   }
@@ -672,7 +768,7 @@ export class PgRepository implements Repository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const before = await client.query('SELECT kind, name FROM budget_accounts WHERE id = $1 FOR UPDATE', [id]);
+      const before = await client.query('SELECT kind, name FROM budget_accounts WHERE id = $1 AND user_id = $2 FOR UPDATE', [id, this.uid]);
       if (!before.rowCount) {
         await client.query('ROLLBACK');
         return null;
@@ -681,13 +777,13 @@ export class PgRepository implements Repository {
         `UPDATE budget_accounts SET kind = $2, name = $3, currency = $5,
            balance_updated_at = CASE WHEN $4::numeric IS NULL THEN NULL ELSE now() END,
            balance = $4
-         WHERE id = $1 RETURNING ${ACCOUNT_COLUMNS}`,
-        [id, a.kind, a.name, a.balance, a.currency],
+         WHERE id = $1 AND user_id = $6 RETURNING ${ACCOUNT_COLUMNS}`,
+        [id, a.kind, a.name, a.balance, a.currency, this.uid],
       );
       // Transactions name their account, so a rename carries over to them.
       await client.query(
-        'UPDATE budget_transactions SET account_kind = $3, account_name = $4 WHERE account_kind = $1 AND account_name = $2',
-        [before.rows[0].kind, before.rows[0].name, a.kind, a.name],
+        'UPDATE budget_transactions SET account_kind = $3, account_name = $4 WHERE user_id = $5 AND account_kind = $1 AND account_name = $2',
+        [before.rows[0].kind, before.rows[0].name, a.kind, a.name, this.uid],
       );
       await client.query('COMMIT');
       return toAccount(rows[0]);
@@ -700,12 +796,12 @@ export class PgRepository implements Repository {
   }
 
   async deleteBudgetAccount(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM budget_accounts WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM budget_accounts WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
   async deleteBudgetTransaction(id: number) {
-    const { rowCount } = await this.pool.query('DELETE FROM budget_transactions WHERE id = $1', [id]);
+    const { rowCount } = await this.pool.query('DELETE FROM budget_transactions WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
@@ -713,9 +809,9 @@ export class PgRepository implements Repository {
     const { rows } = await this.pool.query(
       `SELECT s.captured_at, h.asset_name, h.current_value
        FROM portfolio_snapshots s JOIN holdings h ON h.snapshot_id = s.id
-       WHERE s.data_source = $1 AND h.asset_type = $2 AND h.current_value IS NOT NULL
+       WHERE s.user_id = $3 AND s.data_source = $1 AND h.asset_type = $2 AND h.current_value IS NOT NULL
        ORDER BY s.captured_at, h.asset_name`,
-      [dataSource, assetType],
+      [dataSource, assetType, this.uid],
     );
     const byTime = new Map<string, SavingsPoint>();
     for (const r of rows) {

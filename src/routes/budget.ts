@@ -1,10 +1,11 @@
-import express, { Router, type NextFunction, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { BudgetParseError, parseBudgetWorkbook } from '../budget/parseExcel.js';
 import { monthOf, savingsForMonth, type AccountKind, type BudgetTransaction, type StoredBudgetAccount } from '../domain/budget.js';
 import type { ManualLiability } from '../domain/manualLiabilities.js';
 import type { DataSource } from '../domain/types.js';
-import type { Repository, Snapshot } from '../repositories/types.js';
+import type { Snapshot, UserRepository } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 import type { FxService } from '../services/fx.js';
 
 /** INDmoney's asset type for bank savings accounts (networth_holdings asset_type SA). */
@@ -73,8 +74,6 @@ export const accountSchema = z.object({
   currency: z.enum(['INR', 'USD']).default('INR'),
 });
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
 /** INDmoney bank accounts and cards, and manual cards, keyed the way an account's reference_key names them. */
@@ -177,7 +176,7 @@ export function accountsFor(
 export type BudgetTransactionBody = z.infer<typeof txnSchema>;
 
 /** Validates a transaction and checks its category and line exist (shared by the API and the assistant). */
-export async function checkTransaction(repo: Repository, body: unknown):
+export async function checkTransaction(repo: UserRepository, body: unknown):
   Promise<{ ok: true; txn: BudgetTransactionBody } | { ok: false; status: 400 | 404; message: string }> {
   const parsed = txnSchema.safeParse(body);
   if (!parsed.success) return { ok: false, status: 400, message: parsed.error.issues[0]?.message ?? 'Invalid input' };
@@ -190,11 +189,11 @@ export async function checkTransaction(repo: Repository, body: unknown):
   return { ok: true, txn: t };
 }
 
-export type BudgetRouter = Router & { view: (m: string) => Promise<Record<string, unknown>> };
+/** `view` reads one user's month through the repository it is given. */
+export type BudgetRouter = Router & { view: (repo: UserRepository, m: string) => Promise<Record<string, unknown>> };
 
 /** Monthly budget: the plan, transactions against it, and the bank accounts and cards they moved through. */
-export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }: {
-  repo: Repository;
+export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
   dataSource: DataSource;
   today?: () => Date;
   /** USD → INR for dollar accounts; without it, dollar balances have no ₹ equivalent. */
@@ -209,7 +208,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
   };
 
   /** Everything the Budget page shows for a month (also what the assistant reads). */
-  const view = async (m: string) => {
+  const view = async (repo: UserRepository, m: string) => {
     const [{ categories, items }, txns, history, snapshot, manualDebts] = await Promise.all([
       repo.getBudgetPlan(),
       repo.listBudgetTransactions(m),
@@ -217,7 +216,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
       repo.latestSnapshot(dataSource),
       repo.listManualLiabilities(),
     ]);
-    const [stored, rate] = await Promise.all([accountList(snapshot, manualDebts), fx?.usdInr() ?? null]);
+    const [stored, rate] = await Promise.all([accountList(repo, snapshot, manualDebts), fx?.usdInr() ?? null]);
     const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
     const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
     const sumOf = (ts: BudgetTransaction[]) => r2(ts.reduce((a, t) => a + t.amount, 0));
@@ -266,17 +265,17 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     };
   };
 
-  r.get('/', wrap(async (req, res) => {
+  r.get('/', wrap(async (req, res, repo) => {
     const parsed = month.optional().safeParse(req.query.month);
     if (!parsed.success) return bad(res, parsed.error);
-    res.json(await view(parsed.data ?? monthOf(today())));
+    res.json(await view(repo, parsed.data ?? monthOf(today())));
   }));
 
   /**
    * Your account list. An empty list starts from INDmoney's accounts and Cash, with no balances; after that
    * the list is yours and syncs never change it. (Removing every account starts it again from INDmoney.)
    */
-  const accountList = async (snapshot: Snapshot | null, manualDebts: ManualLiability[]) => {
+  const accountList = async (repo: UserRepository, snapshot: Snapshot | null, manualDebts: ManualLiability[]) => {
     const stored = await repo.listBudgetAccounts();
     if (stored.length) return stored;
     for (const a of startingAccounts(snapshot, manualDebts)) await repo.createBudgetAccount({ ...a, balance: null });
@@ -290,7 +289,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
    * Money in and out per month for the last N months (oldest first), from recorded transactions: income categories
    * count as money in, expense categories as money out. Saved = in − out.
    */
-  r.get('/cashflow', wrap(async (req, res) => {
+  r.get('/cashflow', wrap(async (req, res, repo) => {
     const n = Math.min(24, Math.max(1, Number(req.query.months) || 6));
     const now = today();
     const past = Array.from({ length: n }, (_, i) => monthOf(new Date(now.getFullYear(), now.getMonth() - (n - 1 - i), 1)));
@@ -315,12 +314,12 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
   }));
 
   /** Today's USD → INR, for converting dollar entries as they are typed. */
-  r.get('/fx', wrap(async (_req, res) => {
+  r.get('/fx', wrap(async (_req, res, repo) => {
     const rate = (await fx?.usdInr()) ?? null;
     res.json({ usdInr: rate?.rate ?? null, asOf: rate?.asOf ?? null });
   }));
 
-  r.post('/accounts', wrap(async (req, res) => {
+  r.post('/accounts', wrap(async (req, res, repo) => {
     const parsed = accountSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
     try {
@@ -331,7 +330,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     }
   }));
 
-  r.put('/accounts/:id', wrap(async (req, res) => {
+  r.put('/accounts/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = accountSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
@@ -344,34 +343,34 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     }
   }));
 
-  r.delete('/accounts/:id', wrap(async (req, res) => {
+  r.delete('/accounts/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteBudgetAccount(id))) return notFound(res, 'Account');
     res.status(204).end();
   }));
 
   /** Validates a transaction body and that its line belongs to its category; sends the error itself. */
-  const checkTxn = async (body: unknown, res: Response) => {
+  const checkTxn = async (repo: UserRepository, body: unknown, res: Response) => {
     const checked = await checkTransaction(repo, body);
     if (checked.ok) return checked.txn;
     res.status(checked.status).json({ error: { code: checked.status === 404 ? 'not_found' : 'invalid', message: checked.message } });
   };
 
-  r.post('/transactions', wrap(async (req, res) => {
-    const t = await checkTxn(req.body, res);
+  r.post('/transactions', wrap(async (req, res, repo) => {
+    const t = await checkTxn(repo, req.body, res);
     if (t) res.status(201).json(await repo.createBudgetTransaction(t));
   }));
 
-  r.put('/transactions/:id', wrap(async (req, res) => {
+  r.put('/transactions/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id) return notFound(res, 'Transaction');
-    const t = await checkTxn(req.body, res);
+    const t = await checkTxn(repo, req.body, res);
     if (!t) return;
     const saved = await repo.updateBudgetTransaction(id, t);
     return saved ? res.json(saved) : notFound(res, 'Transaction');
   }));
 
-  r.delete('/transactions/:id', wrap(async (req, res) => {
+  r.delete('/transactions/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteBudgetTransaction(id))) return notFound(res, 'Transaction');
     res.status(204).end();
@@ -381,7 +380,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
   const duplicate = (res: Response) =>
     res.status(409).json({ error: { code: 'duplicate', message: 'There is already a category with this name.' } });
 
-  r.post('/categories', wrap(async (req, res) => {
+  r.post('/categories', wrap(async (req, res, repo) => {
     const parsed = categorySchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
     try {
@@ -392,7 +391,7 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     }
   }));
 
-  r.put('/categories/:id', wrap(async (req, res) => {
+  r.put('/categories/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = categorySchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
@@ -405,13 +404,13 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     }
   }));
 
-  r.delete('/categories/:id', wrap(async (req, res) => {
+  r.delete('/categories/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteBudgetCategory(id))) return notFound(res, 'Category');
     res.status(204).end();
   }));
 
-  r.post('/items', wrap(async (req, res) => {
+  r.post('/items', wrap(async (req, res, repo) => {
     const parsed = itemSchema.extend({ categoryId: z.number().int().positive() }).safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
     const { categoryId, ...input } = parsed.data;
@@ -424,14 +423,14 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     }
   }));
 
-  r.get('/items/:id/history', wrap(async (req, res) => {
+  r.get('/items/:id/history', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const item = id ? (await repo.getBudgetPlan()).items.find((i) => i.id === id) : undefined;
     if (!item) return notFound(res);
     res.json({ item: { id: item.id, name: item.name, planned: item.planned }, months: await repo.budgetLineHistory(item.id) });
   }));
 
-  r.put('/items/:id', wrap(async (req, res) => {
+  r.put('/items/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const parsed = itemSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
@@ -439,14 +438,14 @@ export function budgetRouter({ repo, dataSource, today = () => new Date(), fx }:
     return item ? res.json(item) : notFound(res);
   }));
 
-  r.delete('/items/:id', wrap(async (req, res) => {
+  r.delete('/items/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
     if (!id || !(await repo.deleteBudgetItem(id))) return notFound(res);
     res.status(204).end();
   }));
 
   // The spreadsheet arrives base64-encoded in JSON, so this route allows a larger body.
-  r.post('/import', express.json({ limit: '5mb' }), wrap(async (req, res) => {
+  r.post('/import', express.json({ limit: '5mb' }), wrap(async (req, res, repo) => {
     const parsed = z.object({ file: z.string().min(1, 'No file was sent') }).safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
     try {

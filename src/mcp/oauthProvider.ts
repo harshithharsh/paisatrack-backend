@@ -5,7 +5,7 @@ import type {
   OAuthClientMetadata,
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
-import type { Repository } from '../repositories/types.js';
+import type { SecretStore } from '../repositories/types.js';
 import type { SecretBox } from '../security/crypto.js';
 
 export const OAUTH_KEYS = {
@@ -26,7 +26,7 @@ export class PersistentOAuthProvider implements OAuthClientProvider {
   pendingAuthorizationUrl: URL | null = null;
 
   constructor(
-    private readonly repo: Repository,
+    private readonly repo: SecretStore,
     private readonly box: SecretBox,
     private readonly callbackUrl: string,
     private readonly scope: string,

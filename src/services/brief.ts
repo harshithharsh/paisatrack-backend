@@ -1,5 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
-import type { Repository } from '../repositories/types.js';
+import type { UserRepository } from '../repositories/types.js';
 import type { AssistantModel } from '../routes/settings.js';
 import type { CreateMessage } from './assistant.js';
 import { geminiText } from './gemini.js';
@@ -18,9 +18,9 @@ export interface Brief {
 
 export const BRIEF_KEY = 'assistant:brief';
 
-export async function storedBrief(repo: Repository): Promise<Brief | null> {
+export async function storedBrief(repo: UserRepository): Promise<Brief | null> {
   try {
-    const raw = await repo.getSecret(BRIEF_KEY);
+    const raw = await repo.getSetting(BRIEF_KEY);
     return raw ? (JSON.parse(raw) as Brief) : null;
   } catch {
     return null;

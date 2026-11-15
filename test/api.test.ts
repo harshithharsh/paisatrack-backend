@@ -51,7 +51,7 @@ describe('REST API', () => {
     const alloc = await request(app).get('/api/portfolio/allocation');
     const total = alloc.body.allocation.reduce((a: number, s: { percentage: number }) => a + s.percentage, 0);
     expect(total).toBeCloseTo(100, 0);
-    expect(repo.raw).toHaveLength(2);
+    expect(repo.forUser(1).raw).toHaveLength(2);
   });
 
   it('serves liabilities from the snapshot after a sync', async () => {

@@ -212,3 +212,21 @@ gh repo clone harshithharsh/paisatrack-frontend frontend
 gh repo clone harshithharsh/paisatrack-backend backend
 gh repo clone harshithharsh/paisatrack-data db
 ```
+
+## Accounts
+
+Each person has their own account and sees only their own data. Every data table has a `user_id`, and routes
+reach data only through `repo.forUser(userId)`, which the login guard puts on the request.
+
+- The first account (user 1) is the owner. Only the owner can use the INDmoney and Upstox connection, sync and
+  refresh routes; everyone else gets `403 owner_only` there and enters investments and debts by hand.
+- `POST /api/auth/signup` `{ name, email, password, inviteCode }` needs the code in `INVITE_CODE`. With
+  `INVITE_CODE` unset, sign-up is closed.
+- `POST /api/auth/login` `{ email, password }`, `POST /api/auth/logout`, `GET /api/auth/me`
+  (`{ configured, authenticated, name, email, isOwner, signupOpen }`).
+- An owner account created before accounts had emails logs in with the password alone until it has an email;
+  set `OWNER_EMAIL` to give it one.
+- The backend's own `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` are used for the owner only. Other users add their
+  own key in Settings.
+- `TEST_DATABASE_URL=postgres://localhost:5432/<a throwaway db with "test" in its name> npx vitest run` also runs
+  the two-user isolation tests against PostgreSQL (the database is wiped first).

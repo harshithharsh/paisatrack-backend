@@ -5,32 +5,36 @@ import { loadConfig } from '../src/config.js';
 import { MockSource } from '../src/mcp/mockSource.js';
 import { MemoryRepository } from '../src/repositories/memoryRepository.js';
 
-const make = () => {
+const INVITE = ['test', 'only', 'invite'].join('-');
+const make = (env: Record<string, string> = {}) => {
   const repo = new MemoryRepository();
-  const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource());
+  const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock', ...env } as NodeJS.ProcessEnv), repo, new MockSource());
   return { app, repo };
 };
 // Test-only values for this in-memory app.
 const SECRET = ['test', 'only', 'pass', 'phrase'].join('-');
+const OTHER = ['another', 'test', 'phrase'].join('-');
 const cookieFrom = (res: request.Response) => String(res.headers['set-cookie']?.[0] ?? '').split(';')[0];
+const signedOut = { authenticated: false, name: null, email: null, isOwner: false };
 
 describe('login', () => {
   it('is open until a login is created, then needs a session for everything but auth and health', async () => {
     const { app, repo } = make();
-    expect((await request(app).get('/api/auth/me')).body).toEqual({ configured: false, authenticated: false, name: null });
+    expect((await request(app).get('/api/auth/me')).body).toEqual({ configured: false, ...signedOut, signupOpen: false });
     expect((await request(app).get('/api/goals')).status).toBe(200);
 
     expect((await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: 'short' })).status).toBe(400);
     const setup = await request(app).post('/api/auth/setup').send({ name: ' Harshith ', password: SECRET });
     expect(setup.status).toBe(201);
-    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith' });
+    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith', email: null, isOwner: true, signupOpen: false });
     expect(setup.headers['set-cookie'][0]).toMatch(/HttpOnly; SameSite=Lax/);
     const cookie = cookieFrom(setup);
 
     // The password is stored only as a salted hash, and the session only as a hash of its token.
-    const stored = JSON.stringify([await repo.getSecret('auth:account'), await repo.getSecret('auth:sessions')]);
+    const stored = JSON.stringify([repo.users, repo.sessions]);
     expect(stored).not.toContain(SECRET);
     expect(stored).not.toContain(cookie.split('=')[1]);
+    expect(repo.sessions).toMatchObject([{ userId: 1 }]);
 
     const blocked = await request(app).get('/api/goals');
     expect(blocked.status).toBe(401);
@@ -45,12 +49,13 @@ describe('login', () => {
     expect((await request(app).post('/api/auth/setup').send({ name: 'Other', password: SECRET })).status).toBe(409);
   });
 
-  it('logs in with the right password, logs out, and locks after repeated wrong passwords', async () => {
+  it('lets the owner from before emails log in with the password alone, logs out, and locks after repeated wrong passwords', async () => {
     const { app } = make();
     const first = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET }));
 
     const out = await request(app).post('/api/auth/logout').set('Cookie', first);
-    expect(out.body).toEqual({ configured: true, authenticated: false, name: 'Harshith' });
+    // Signed out, nobody's name is shown.
+    expect(out.body).toEqual({ configured: true, ...signedOut, signupOpen: false });
     expect((await request(app).get('/api/goals').set('Cookie', first)).status).toBe(401);
 
     const wrong = await request(app).post('/api/auth/login').send({ password: 'not-the-one' });
@@ -59,11 +64,93 @@ describe('login', () => {
 
     const ok = await request(app).post('/api/auth/login').send({ password: SECRET });
     expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ authenticated: true, name: 'Harshith', isOwner: true });
     expect((await request(app).get('/api/goals').set('Cookie', cookieFrom(ok))).status).toBe(200);
 
     for (let i = 0; i < 5; i++) await request(app).post('/api/auth/login').send({ password: 'not-the-one' });
     const locked = await request(app).post('/api/auth/login').send({ password: SECRET });
     expect(locked.status).toBe(429);
     expect(locked.body.error.code).toBe('locked');
+  });
+
+  it('gives the owner an email from OWNER_EMAIL, after which the password alone is not enough', async () => {
+    const repo = new MemoryRepository();
+    const mock = { INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv;
+    await request(createApp(loadConfig(mock), repo, new MockSource()).app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    // The same data, restarted with OWNER_EMAIL set.
+    const { app } = createApp(loadConfig({ ...mock, OWNER_EMAIL: 'Owner@Example.com' } as NodeJS.ProcessEnv), repo, new MockSource());
+    expect((await request(app).post('/api/auth/login').send({ password: SECRET })).body.error.code).toBe('email_required');
+    const ok = await request(app).post('/api/auth/login').send({ email: ' OWNER@example.com ', password: SECRET });
+    expect(ok.body).toMatchObject({ authenticated: true, email: 'owner@example.com', isOwner: true });
+  });
+});
+
+describe('sign-up', () => {
+  const person = { name: 'Asha', email: 'asha@example.com', password: OTHER, inviteCode: INVITE };
+  const withOwner = async (env: Record<string, string> = { INVITE_CODE: INVITE }) => {
+    const made = make(env);
+    await request(made.app).post('/api/auth/setup').send({ name: 'Harshith', email: 'owner@example.com', password: SECRET });
+    return made;
+  };
+
+  it('is refused when no invite code is configured', async () => {
+    const { app, repo } = await withOwner({});
+    expect((await request(app).get('/api/auth/me')).body.signupOpen).toBe(false);
+    const res = await request(app).post('/api/auth/signup').send(person);
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('signup_closed');
+    expect(repo.users).toHaveLength(1);
+  });
+
+  it('needs the right invite code, a valid email and a real password', async () => {
+    const { app, repo } = await withOwner();
+    expect((await request(app).get('/api/auth/me')).body.signupOpen).toBe(true);
+    const bad = await request(app).post('/api/auth/signup').send({ ...person, inviteCode: 'guess-guess' });
+    expect(bad.status).toBe(403);
+    expect(bad.body.error.code).toBe('bad_invite');
+    expect((await request(app).post('/api/auth/signup').send({ ...person, inviteCode: undefined })).status).toBe(400);
+    expect((await request(app).post('/api/auth/signup').send({ ...person, email: 'not-an-email' })).status).toBe(400);
+    expect((await request(app).post('/api/auth/signup').send({ ...person, password: 'short' })).status).toBe(400);
+    expect(repo.users).toHaveLength(1);
+  });
+
+  it('creates an account that is signed in, is not the owner, and logs in by email', async () => {
+    const { app, repo } = await withOwner();
+    const res = await request(app).post('/api/auth/signup').send({ ...person, email: ' Asha@Example.com ' });
+    expect(res.status).toBe(201);
+    expect(res.body).toEqual({ configured: true, authenticated: true, name: 'Asha', email: 'asha@example.com', isOwner: false, signupOpen: true });
+    expect(JSON.stringify(repo.users)).not.toContain(OTHER);
+    expect((await request(app).get('/api/goals').set('Cookie', cookieFrom(res))).status).toBe(200);
+
+    const again = await request(app).post('/api/auth/signup').send({ ...person, name: 'Copy' });
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('email_taken');
+
+    const login = await request(app).post('/api/auth/login').send({ email: 'ASHA@example.com', password: OTHER });
+    expect(login.body).toMatchObject({ authenticated: true, name: 'Asha', isOwner: false });
+    expect((await request(app).get('/api/auth/me').set('Cookie', cookieFrom(login))).body).toMatchObject({ name: 'Asha', email: 'asha@example.com' });
+    // Each password opens only its own account, and an unknown email reads the same as a wrong password.
+    const crossed = await request(app).post('/api/auth/login').send({ email: 'asha@example.com', password: SECRET });
+    const unknown = await request(app).post('/api/auth/login').send({ email: 'nobody@example.com', password: SECRET });
+    expect([crossed.status, unknown.status]).toEqual([401, 401]);
+    expect(unknown.body).toEqual(crossed.body);
+    // The owner now has an email, so a password alone opens nothing.
+    expect((await request(app).post('/api/auth/login').send({ password: OTHER })).status).toBe(400);
+  });
+
+  it('locks one account after repeated wrong passwords without locking anyone else', async () => {
+    const { app } = await withOwner();
+    await request(app).post('/api/auth/signup').send(person);
+    for (let i = 0; i < 5; i++) await request(app).post('/api/auth/login').send({ email: person.email, password: 'not-the-one' });
+    expect((await request(app).post('/api/auth/login').send({ email: person.email, password: OTHER })).status).toBe(429);
+    expect((await request(app).post('/api/auth/login').send({ email: 'owner@example.com', password: SECRET })).status).toBe(200);
+  });
+
+  it('stops invite-code guessing after five wrong codes', async () => {
+    const { app, repo } = await withOwner();
+    for (let i = 0; i < 5; i++) await request(app).post('/api/auth/signup').send({ ...person, inviteCode: `guess-${i}-guess` });
+    const res = await request(app).post('/api/auth/signup').send(person);
+    expect(res.status).toBe(429);
+    expect(repo.users).toHaveLength(1);
   });
 });

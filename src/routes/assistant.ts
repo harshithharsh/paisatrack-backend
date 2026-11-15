@@ -1,9 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { Router, type NextFunction, type Request, type Response } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { logger } from '../logger.js';
 import type { DataSource } from '../domain/types.js';
-import type { Repository } from '../repositories/types.js';
+import { OWNER_ID } from '../repositories/types.js';
+import { userRoute as wrap } from '../security/session.js';
 import { AttachmentError, claudeContent, geminiParts, readAttachments, withoutFileData, type ReadAttachment } from '../services/attachments.js';
 import { BRIEF_KEY, BriefError, briefFacts, storedBrief, writeBrief, type Brief } from '../services/brief.js';
 import { anthropicCreate, runAssistant, type CreateMessage } from '../services/assistant.js';
@@ -25,12 +26,9 @@ const geminiChat = z.object({
   messages: z.array(z.object({ role: z.enum(['user', 'model']), parts: z.array(z.record(z.any())).min(1) })).min(1).max(400),
 });
 
-type Handler = (req: Request, res: Response) => Promise<unknown>;
-const wrap = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
 
 /** The in-app assistant: records transactions and answers budget questions through Claude. */
-export function assistantRouter({ repo, budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box }: {
-  repo: Repository;
+export function assistantRouter({ budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box }: {
   budget: BudgetRouter;
   dataSource: DataSource;
   createClient?: (apiKey: string) => CreateMessage;
@@ -56,7 +54,7 @@ export function assistantRouter({ repo, budget, dataSource, createClient = anthr
     throw err;
   };
 
-  r.post('/chat', wrap(async (req, res) => {
+  r.post('/chat', wrap(async (req, res, repo) => {
     const settings = await readAssistantSettings(repo, env, box);
     // One line per message: which provider and model, how long, and the outcome. Never the text or the key.
     const started = Date.now();
@@ -135,9 +133,9 @@ export function assistantRouter({ repo, budget, dataSource, createClient = anthr
   }));
 
   // The dashboard brief. GET returns the last one written; POST writes a new one (one model request) and keeps it.
-  r.get('/brief', wrap(async (_req, res) => res.json({ brief: await storedBrief(repo) })));
+  r.get('/brief', wrap(async (_req, res, repo) => res.json({ brief: await storedBrief(repo) })));
 
-  r.post('/brief', wrap(async (_req, res) => {
+  r.post('/brief', wrap(async (_req, res, repo) => {
     const settings = await readAssistantSettings(repo, env, box);
     const started = Date.now();
     const model = settings.provider === 'gemini' ? settings.gemini.model : settings.model;
@@ -152,14 +150,14 @@ export function assistantRouter({ repo, budget, dataSource, createClient = anthr
       return fail(res, 409, 'no_api_key', 'Add your Anthropic API key in Settings to get the brief.');
     }
     const facts = await briefFacts(repo, dataSource, budget, today());
-    if (!facts) return fail(res, 409, 'no_data', 'There is nothing to brief yet. Sync INDmoney or add an investment first.');
+    if (!facts) return fail(res, 409, 'no_data', repo.userId === OWNER_ID ? 'There is nothing to brief yet. Sync INDmoney or add an investment first.' : 'There is nothing to brief yet. Add an investment first.');
     logger.info('assistant brief asked', { provider: settings.provider, model, figuresMs: Date.now() - started });
     try {
       const written = settings.provider === 'gemini'
         ? await writeBrief(facts, settings.notes, { provider: 'gemini', fetchFn: geminiFetch, apiKey: settings.gemini.apiKey!, model: settings.gemini.model! })
         : await writeBrief(facts, settings.notes, { provider: 'anthropic', create: createClient(settings.apiKey!), model: settings.model });
       const brief: Brief = { ...written, generatedAt: today().toISOString(), provider: settings.provider, model: model! };
-      await repo.setSecret(BRIEF_KEY, JSON.stringify(brief));
+      await repo.setSetting(BRIEF_KEY, JSON.stringify(brief));
       res.json({ brief });
     } catch (err) {
       if (err instanceof BriefError) return fail(res, 502, 'assistant_error', err.message);

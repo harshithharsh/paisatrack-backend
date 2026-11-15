@@ -3,7 +3,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { auth, UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { Config } from '../config.js';
 import { logger } from '../logger.js';
-import type { Repository, ToolInfo } from '../repositories/types.js';
+import type { SecretStore, ToolInfo } from '../repositories/types.js';
 import { SecretBox } from '../security/crypto.js';
 import { heldAssetTypes, INDMONEY_ASSET_LABELS, SNAPSHOT_TO_HOLDINGS_CODE } from '../domain/normalize.js';
 import { OAUTH_KEYS, PersistentOAuthProvider } from './oauthProvider.js';
@@ -82,7 +82,7 @@ export class IndmoneyMcpSource implements PortfolioSource {
 
   constructor(
     private readonly config: Config,
-    private readonly repo: Repository,
+    private readonly repo: SecretStore,
   ) {
     this.serverUrl = config.INDMONEY_MCP_URL;
     this.box = config.TOKEN_ENCRYPTION_KEY ? new SecretBox(config.TOKEN_ENCRYPTION_KEY) : null;

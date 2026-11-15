@@ -4,7 +4,7 @@ import type { Config } from './config.js';
 import { IndmoneyMcpSource } from './mcp/indmoneySource.js';
 import { MockSource } from './mcp/mockSource.js';
 import type { PortfolioSource } from './mcp/types.js';
-import type { Repository } from './repositories/types.js';
+import { OWNER_ID, type Repository } from './repositories/types.js';
 import { apiRouter, errorHandler } from './routes/api.js';
 import { goalsRouter } from './routes/goals.js';
 import { UpstoxClient } from './upstox/client.js';
@@ -39,7 +39,8 @@ export function createApp(
   } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
-  const sync = new SyncService(source, repo, {
+  // Syncs belong to the owner: INDmoney and Upstox are linked for that account only.
+  const sync = new SyncService(source, repo.forUser(OWNER_ID), {
     defaultCurrency: config.DEFAULT_CURRENCY,
     storeRawPayloads: config.STORE_RAW_PAYLOADS,
     upstox,
@@ -54,18 +55,18 @@ export function createApp(
   // Chat messages can carry attached files (up to 8 MB, which is about 11 MB once encoded).
   app.use('/api/assistant', express.json({ limit: '14mb' }));
   app.use(express.json({ limit: '100kb' }));
-  // Once a login has been created, everything below needs a signed-in session (cookie). Before that the app is open
-  // so the login can be set up.
-  const auth = createAuth(repo);
+  // Everything below needs a signed-in session (cookie); the guard hands each request that user's own repository,
+  // which is the only way the routes reach data. Before the first account exists the app is open so it can be set up.
+  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, ownerEmail: config.OWNER_EMAIL });
   app.use('/api/auth', auth.router);
   app.use('/api', auth.guard);
   // INDmoney access is read-only: there are no trade, order or transfer routes.
   // The only writes are to this app's own tables (goals, manual investments, manual liabilities, budget, settings).
   // The assistant sends budget data to Anthropic's API only when you have added your own API key in Settings.
-  app.use('/api/investments/manual', manualInvestmentsRouter(repo));
-  app.use('/api/liabilities/manual', manualLiabilitiesRouter(repo));
-  app.use('/api/rewards', rewardsRouter(repo, options.today));
-  const budget = budgetRouter({ repo, dataSource: source.dataSource, fx: options.fx ?? createFxService() });
+  app.use('/api/investments/manual', manualInvestmentsRouter());
+  app.use('/api/liabilities/manual', manualLiabilitiesRouter());
+  app.use('/api/rewards', rewardsRouter(options.today));
+  const budget = budgetRouter({ dataSource: source.dataSource, fx: options.fx ?? createFxService() });
   app.use('/api/budget', budget);
   // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
   let box: SecretBox | undefined;
@@ -74,10 +75,10 @@ export function createApp(
   } catch {
     box = undefined;
   }
-  app.use('/api/settings', settingsRouter(repo, options.env, options.geminiFetch, box));
-  app.use('/api/assistant', assistantRouter({ repo, budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box }));
-  app.use('/api/goals', goalsRouter({ repo, dataSource: source.dataSource, today: options.today }));
-  app.use('/api', apiRouter({ config, repo, source, sync, upstox }));
+  app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box));
+  app.use('/api/assistant', assistantRouter({ budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box }));
+  app.use('/api/goals', goalsRouter({ dataSource: source.dataSource, today: options.today }));
+  app.use('/api', apiRouter({ config, db: repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);
   return { app, sync, source };
