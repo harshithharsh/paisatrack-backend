@@ -159,6 +159,7 @@ function toUser(r: Record<string, unknown>): User {
     passwordHash: r.password_hash as string,
     passwordSalt: r.password_salt as string,
     createdAt: iso(r.created_at)!,
+    googleSub: (r.google_sub as string) ?? null,
   };
 }
 
@@ -221,6 +222,16 @@ export class PgRepository implements Repository {
 
   async setUserEmail(id: number, email: string) {
     const { rows } = await this.pool.query('UPDATE users SET email = $2 WHERE id = $1 RETURNING *', [id, email.toLowerCase()]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async findUserByGoogleSub(sub: string) {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE google_sub = $1', [sub]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async setUserGoogleSub(id: number, sub: string) {
+    const { rows } = await this.pool.query('UPDATE users SET google_sub = $2 WHERE id = $1 RETURNING *', [id, sub]);
     return rows[0] ? toUser(rows[0]) : null;
   }
 

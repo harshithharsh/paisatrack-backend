@@ -53,7 +53,7 @@ export class MemoryRepository implements Repository {
   async createUser(input: { name: string; email: string | null; passwordHash: string; passwordSalt: string }) {
     const email = input.email?.toLowerCase() ?? null;
     if (email && this.users.some((u) => u.email === email)) throw new Error('duplicate key value violates unique constraint');
-    const user: User = { ...input, email, id: this.ids.take('user'), createdAt: new Date().toISOString() };
+    const user: User = { ...input, email, id: this.ids.take('user'), createdAt: new Date().toISOString(), googleSub: null };
     this.users.push(user);
     return user;
   }
@@ -62,6 +62,16 @@ export class MemoryRepository implements Repository {
     if (!user) return null;
     if (this.users.some((u) => u.id !== id && u.email === email.toLowerCase())) throw new Error('duplicate key value violates unique constraint');
     user.email = email.toLowerCase();
+    return user;
+  }
+  async findUserByGoogleSub(sub: string) {
+    return this.users.find((u) => u.googleSub === sub) ?? null;
+  }
+  async setUserGoogleSub(id: number, sub: string) {
+    const user = this.users.find((u) => u.id === id);
+    if (!user) return null;
+    if (this.users.some((u) => u.id !== id && u.googleSub === sub)) throw new Error('duplicate key value violates unique constraint');
+    user.googleSub = sub;
     return user;
   }
   async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number) {

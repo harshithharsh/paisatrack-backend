@@ -20,13 +20,13 @@ const signedOut = { authenticated: false, name: null, email: null, isOwner: fals
 describe('login', () => {
   it('is open until a login is created, then needs a session for everything but auth and health', async () => {
     const { app, repo } = make();
-    expect((await request(app).get('/api/auth/me')).body).toEqual({ configured: false, ...signedOut, signupOpen: false });
+    expect((await request(app).get('/api/auth/me')).body).toEqual({ configured: false, ...signedOut, signupOpen: false, inviteRequired: false, googleEnabled: false });
     expect((await request(app).get('/api/goals')).status).toBe(200);
 
     expect((await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: 'short' })).status).toBe(400);
     const setup = await request(app).post('/api/auth/setup').send({ name: ' Harshith ', password: SECRET });
     expect(setup.status).toBe(201);
-    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith', email: null, isOwner: true, signupOpen: false });
+    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith', email: null, isOwner: true, signupOpen: false, inviteRequired: false, googleEnabled: false });
     expect(setup.headers['set-cookie'][0]).toMatch(/HttpOnly; SameSite=Lax/);
     const cookie = cookieFrom(setup);
 
@@ -55,7 +55,7 @@ describe('login', () => {
 
     const out = await request(app).post('/api/auth/logout').set('Cookie', first);
     // Signed out, nobody's name is shown.
-    expect(out.body).toEqual({ configured: true, ...signedOut, signupOpen: false });
+    expect(out.body).toEqual({ configured: true, ...signedOut, signupOpen: false, inviteRequired: false, googleEnabled: false });
     expect((await request(app).get('/api/goals').set('Cookie', first)).status).toBe(401);
 
     const wrong = await request(app).post('/api/auth/login').send({ password: 'not-the-one' });
@@ -108,7 +108,8 @@ describe('sign-up', () => {
     const bad = await request(app).post('/api/auth/signup').send({ ...person, inviteCode: 'guess-guess' });
     expect(bad.status).toBe(403);
     expect(bad.body.error.code).toBe('bad_invite');
-    expect((await request(app).post('/api/auth/signup').send({ ...person, inviteCode: undefined })).status).toBe(400);
+    const missing = await request(app).post('/api/auth/signup').send({ ...person, inviteCode: undefined });
+    expect([missing.status, missing.body.error.code]).toEqual([403, 'invite_required']);
     expect((await request(app).post('/api/auth/signup').send({ ...person, email: 'not-an-email' })).status).toBe(400);
     expect((await request(app).post('/api/auth/signup').send({ ...person, password: 'short' })).status).toBe(400);
     expect(repo.users).toHaveLength(1);
@@ -118,7 +119,7 @@ describe('sign-up', () => {
     const { app, repo } = await withOwner();
     const res = await request(app).post('/api/auth/signup').send({ ...person, email: ' Asha@Example.com ' });
     expect(res.status).toBe(201);
-    expect(res.body).toEqual({ configured: true, authenticated: true, name: 'Asha', email: 'asha@example.com', isOwner: false, signupOpen: true });
+    expect(res.body).toEqual({ configured: true, authenticated: true, name: 'Asha', email: 'asha@example.com', isOwner: false, signupOpen: true, inviteRequired: true, googleEnabled: false });
     expect(JSON.stringify(repo.users)).not.toContain(OTHER);
     expect((await request(app).get('/api/goals').set('Cookie', cookieFrom(res))).status).toBe(200);
 

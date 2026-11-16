@@ -26,6 +26,7 @@ app.listen(config.PORT, config.HOST, () => {
   if (!['127.0.0.1', 'localhost', '::1'].includes(config.HOST)) logger.warn(`HOST=${config.HOST}: the API is reachable from other devices on this network.`);
   if (config.INDMONEY_MODE === 'mock') logger.warn('INDMONEY_MODE=mock: serving labelled MOCK data, not INDmoney.');
   for (const m of missingLiveConfig(config)) logger.warn(`Missing configuration: ${m}`);
-  if (!config.INVITE_CODE) logger.info('INVITE_CODE is not set: sign-up is closed.');
+  if (config.OPEN_SIGNUP) logger.info('OPEN_SIGNUP=true: anyone can create an account.');
+  else if (!config.INVITE_CODE) logger.info('INVITE_CODE is not set: sign-up is closed.');
   startAutoRefresh({ sync, repo: repo.forUser(OWNER_ID), dataSource: source.dataSource, everyHours: config.AUTO_REFRESH_HOURS });
 });

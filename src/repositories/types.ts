@@ -63,6 +63,8 @@ export interface User {
   passwordHash: string;
   passwordSalt: string;
   createdAt: string;
+  /** Google account id when the person has signed in with Google; null otherwise. */
+  googleSub: string | null;
 }
 
 /** App-wide key-value secrets (the INDmoney OAuth state). Nothing personal lives here. */
@@ -88,6 +90,9 @@ export interface Repository extends SecretStore {
   createUser(input: { name: string; email: string | null; passwordHash: string; passwordSalt: string }): Promise<User>;
   /** Throws on a duplicate email. */
   setUserEmail(id: number, email: string): Promise<User | null>;
+  findUserByGoogleSub(sub: string): Promise<User | null>;
+  /** Links a Google account. Throws if that Google account is already linked to someone else. */
+  setUserGoogleSub(id: number, sub: string): Promise<User | null>;
 
   /** Stores a hash of the session token (never the token) and keeps only the user's newest `keep` sessions. */
   createSession(userId: number, tokenHash: string, expiresAt: number, keep: number): Promise<void>;

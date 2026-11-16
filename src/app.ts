@@ -17,6 +17,7 @@ import { settingsRouter } from './routes/settings.js';
 import type { CreateMessage } from './services/assistant.js';
 import { createFxService, type FxService } from './services/fx.js';
 import { createAuth } from './security/auth.js';
+import { createGoogleVerifier, type GoogleVerifier } from './security/google.js';
 import { hostCheck } from './security/hostCheck.js';
 import { SecretBox } from './security/crypto.js';
 import { SyncService } from './services/syncService.js';
@@ -36,6 +37,8 @@ export function createApp(
     /** fetch used for Google's Gemini API (tests pass a fake). */
     geminiFetch?: typeof fetch;
     env?: NodeJS.ProcessEnv;
+    /** Checks Google ID tokens (tests pass one with their own keys). Default: Google's keys, when GOOGLE_CLIENT_IDS is set. */
+    googleVerifier?: GoogleVerifier;
   } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
@@ -57,7 +60,9 @@ export function createApp(
   app.use(express.json({ limit: '100kb' }));
   // Everything below needs a signed-in session (cookie); the guard hands each request that user's own repository,
   // which is the only way the routes reach data. Before the first account exists the app is open so it can be set up.
-  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, ownerEmail: config.OWNER_EMAIL });
+  const googleClientIds = (config.GOOGLE_CLIENT_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const googleVerifier = options.googleVerifier ?? (googleClientIds.length ? createGoogleVerifier(googleClientIds) : undefined);
+  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier });
   app.use('/api/auth', auth.router);
   app.use('/api', auth.guard);
   // INDmoney access is read-only: there are no trade, order or transfer routes.

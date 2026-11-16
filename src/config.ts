@@ -30,6 +30,10 @@ const schema = z.object({
   INVITE_CODE: z.preprocess(emptyToUndefined, z.string().min(8, 'INVITE_CODE must be at least 8 characters').optional()),
   /** Email for the owner's account, applied once if that account has none (it was created before accounts had emails). */
   OWNER_EMAIL: z.preprocess(emptyToUndefined, z.string().email().optional()),
+  /** Google OAuth client IDs (iOS and web), comma-separated. Unset = Google sign-in is off. Public identifiers, not secrets. */
+  GOOGLE_CLIENT_IDS: z.preprocess(emptyToUndefined, z.string().optional()),
+  /** true = anyone can create an account, no invite code. Each account still sees only its own data. */
+  OPEN_SIGNUP: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).default('false')).transform((v) => v === 'true'),
 });
 
 export type Config = z.infer<typeof schema> & { toolArgs: Record<string, Record<string, unknown>> };

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { logger } from '../logger.js';
 import { OWNER_ID, type Repository, type User } from '../repositories/types.js';
 import './session.js';
+import { GoogleTokenError, type GoogleVerifier } from './google.js';
 
 const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
@@ -49,10 +50,14 @@ function lockouts(now: () => number) {
 }
 
 export interface AuthOptions {
-  /** Sign-up needs this code. Unset means sign-up is closed. */
+  /** Sign-up needs this code. Unset means sign-up is closed, unless openSignup is on. */
   inviteCode?: string;
+  /** Anyone can sign up, without an invite code. Each account still sees only its own data. */
+  openSignup?: boolean;
   /** Gives the owner's account (made before accounts had emails) its email, the first time it is seen without one. */
   ownerEmail?: string;
+  /** Checks Google ID tokens. Unset = Google sign-in is off. */
+  googleVerifier?: GoogleVerifier;
   now?: () => number;
 }
 
@@ -61,8 +66,10 @@ export interface AuthOptions {
  * cookie then says who they are. The guard puts that user's own repository on the request, which is the only way
  * routes reach data. Until the first account exists the app is open (so it can be set up) and acts as the owner.
  */
-export function createAuth(repo: Repository, { inviteCode, ownerEmail, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
+export function createAuth(repo: Repository, { inviteCode, openSignup = false, ownerEmail, googleVerifier, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
   const locks = lockouts(now);
+  /** Who can make a new account: nobody, people with the invite code, or anyone. */
+  const signupMode: 'closed' | 'invite' | 'open' = openSignup ? 'open' : inviteCode ? 'invite' : 'closed';
   let anyUsers = false;
   const configured = async () => {
     if (!anyUsers) anyUsers = (await repo.countUsers()) > 0;
@@ -113,7 +120,9 @@ export function createAuth(repo: Repository, { inviteCode, ownerEmail, now = Dat
     name: user?.name ?? null,
     email: user?.email ?? null,
     isOwner: user?.id === OWNER_ID,
-    signupOpen: !!inviteCode,
+    signupOpen: signupMode !== 'closed',
+    inviteRequired: signupMode === 'invite',
+    googleEnabled: !!googleVerifier,
   });
 
   const password = z.string().min(8, 'Use at least 8 characters').max(200, 'Keep the password under 200 characters');
@@ -139,15 +148,16 @@ export function createAuth(repo: Repository, { inviteCode, ownerEmail, now = Dat
     res.status(201).json(await view(user));
   }));
 
-  // Invite-only: needs the code in INVITE_CODE. With no code configured, nobody can sign up.
+  // Sign-up: open to anyone (OPEN_SIGNUP), invite-only (the code in INVITE_CODE), or closed when neither is set.
   r.post('/signup', wrap(async (req, res) => {
-    if (!inviteCode) return fail(res, 403, 'signup_closed', 'Sign-up isn’t open right now.');
+    if (signupMode === 'closed') return fail(res, 403, 'signup_closed', 'Sign-up isn’t open right now.');
     if (!(await configured())) return fail(res, 409, 'not_set_up', 'The owner’s account has to be created first.');
     const from = `invite:${req.ip ?? ''}`;
     if (locks.locked(from)) return fail(res, 429, 'locked', 'Too many wrong invite codes. Wait a minute and try again.');
-    const parsed = z.object({ name, email, password, inviteCode: z.string().max(200) }).safeParse(req.body);
+    const parsed = z.object({ name, email, password, inviteCode: z.string().max(200).optional() }).safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Invalid input');
-    if (!sameText(parsed.data.inviteCode.trim(), inviteCode)) {
+    if (signupMode === 'invite' && !parsed.data.inviteCode?.trim()) return fail(res, 403, 'invite_required', 'Enter your invite code.');
+    if (signupMode === 'invite' && !sameText(parsed.data.inviteCode!.trim(), inviteCode!)) {
       locks.fail(from);
       logger.warn('sign-up refused: wrong invite code');
       return fail(res, 403, 'bad_invite', 'That invite code isn’t right.');
@@ -194,6 +204,72 @@ export function createAuth(repo: Repository, { inviteCode, ownerEmail, now = Dat
       return fail(res, 401, 'wrong_password', sentEmail ? 'That email or password isn’t right.' : 'That password isn’t right.');
     }
     locks.clear(key);
+    await startSession(res, user);
+    res.json(await view(user));
+  }));
+
+  /**
+   * Sign in with Google. The phone sends the ID token Google gave it; the server checks it (signature, issuer, audience,
+   * expiry) and that Google has verified the email. Then: the Google account already linked signs in; else an account
+   * with the same verified email is linked and signs in; else a new account is made, which needs the invite code.
+   */
+  r.post('/google', wrap(async (req, res) => {
+    if (!googleVerifier) return fail(res, 404, 'google_disabled', 'Google sign-in isn’t set up on this server.');
+    if (!(await configured())) return fail(res, 409, 'not_set_up', 'The owner’s account has to be created first.');
+    const from = `google:${req.ip ?? ''}`;
+    if (locks.locked(from)) return fail(res, 429, 'locked', 'Too many failed sign-ins. Wait a minute and try again.');
+    const parsed = z.object({ idToken: z.string().min(1).max(8192), inviteCode: z.string().max(200).optional() }).safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'invalid', 'Send the Google sign-in token');
+
+    let identity;
+    try {
+      identity = await googleVerifier(parsed.data.idToken);
+    } catch (err) {
+      if (!(err instanceof GoogleTokenError)) throw err;
+      locks.fail(from);
+      logger.warn('Google sign-in refused: token did not verify');
+      return fail(res, 401, 'bad_google_token', 'Google sign-in didn’t go through. Try again.');
+    }
+    if (!identity.emailVerified) return fail(res, 403, 'email_unverified', 'Google hasn’t verified this email address yet.');
+    const emailOk = email.safeParse(identity.email);
+    if (!emailOk.success) return fail(res, 400, 'invalid', 'Google didn’t share a usable email address.');
+
+    let user = await repo.findUserByGoogleSub(identity.sub);
+    if (!user) {
+      const byEmail = await repo.findUserByEmail(emailOk.data);
+      if (byEmail) {
+        if (byEmail.googleSub && byEmail.googleSub !== identity.sub) {
+          return fail(res, 409, 'google_mismatch', 'This email is linked to a different Google account.');
+        }
+        user = await repo.setUserGoogleSub(byEmail.id, identity.sub);
+        logger.info('Google account linked', { userId: byEmail.id });
+      }
+    }
+    if (!user) {
+      // A new person: same rule as sign-up with a password, so Google can't be used to get round it.
+      if (signupMode === 'closed') return fail(res, 403, 'signup_closed', 'Sign-up isn’t open right now.');
+      if (signupMode === 'invite') {
+        const code = parsed.data.inviteCode?.trim();
+        if (!code) return fail(res, 403, 'invite_required', 'You’re new here: enter your invite code, then continue with Google.');
+        if (!sameText(code, inviteCode!)) {
+          locks.fail(from);
+          return fail(res, 403, 'bad_invite', 'That invite code isn’t right.');
+        }
+      }
+      const displayName = (identity.name ?? emailOk.data.split('@')[0]).trim().slice(0, 40) || 'PaisaTrack user';
+      try {
+        // Google-only accounts get a random password nobody knows; they sign in with Google.
+        const created = await repo.createUser({ name: displayName, email: emailOk.data, ...(await hashPassword(randomBytes(32).toString('base64url'))) });
+        user = await repo.setUserGoogleSub(created.id, identity.sub);
+      } catch (err) {
+        if (isDuplicate(err)) return fail(res, 409, 'email_taken', 'An account with this email already exists. Log in instead.');
+        throw err;
+      }
+      anyUsers = true;
+      logger.info('account created with Google', { userId: user?.id });
+    }
+    if (!user) throw new Error('Google sign-in could not find or create the account');
+    locks.clear(from);
     await startSession(res, user);
     res.json(await view(user));
   }));

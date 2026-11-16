@@ -235,6 +235,8 @@ CREATE TABLE IF NOT EXISTS users (
   password_salt  TEXT NOT NULL,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Google account id (the token's "sub") for people who sign in with Google. NULL when not linked.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT UNIQUE;
 
 -- Signed-in browsers: a hash of each session token (never the token), whose it is and when it expires.
 CREATE TABLE IF NOT EXISTS sessions (
