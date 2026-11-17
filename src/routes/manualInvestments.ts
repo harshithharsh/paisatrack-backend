@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { userRoute as wrap } from '../security/session.js';
+import { livePricesOn, refreshUserPrices } from '../services/livePrices.js';
+import { isValidRef, type PriceService } from '../services/prices.js';
 
 const money = z.number().finite().min(0, 'Amounts cannot be negative').max(1e13, 'Amount is too large');
 
@@ -10,11 +12,22 @@ export const manualInvestmentSchema = z.object({
   quantity: z.number().finite().min(0, 'Quantity cannot be negative').nullable().default(null),
   investedAmount: money.nullable().default(null),
   currentValue: money,
+  // Optional market price link. Leaving both out on an edit keeps the current link; null removes it.
+  priceKind: z.enum(['stock', 'mf']).nullable().optional(),
+  priceRef: z.string().trim().max(40).nullable().optional(),
+}).superRefine((m, ctx) => {
+  if (!m.priceKind) return;
+  if (!m.priceRef || !isValidRef(m.priceKind, m.priceRef)) {
+    ctx.addIssue({ code: 'custom', path: ['priceRef'], message: 'Pick a stock or fund from the list' });
+  }
+  if (!m.quantity || m.quantity <= 0) {
+    ctx.addIssue({ code: 'custom', path: ['quantity'], message: 'Enter how many units you hold, so the value can follow the price' });
+  }
 });
 
 
 /** CRUD for hand-entered investments. These are this app's own records; nothing is sent to INDmoney. */
-export function manualInvestmentsRouter(): Router {
+export function manualInvestmentsRouter(prices?: PriceService): Router {
   const r = Router();
   const notFound = (res: Response) => res.status(404).json({ error: { code: 'not_found', message: 'Investment not found' } });
   const invalid = (res: Response, err: z.ZodError) =>
@@ -26,12 +39,21 @@ export function manualInvestmentsRouter(): Router {
     return Number.isInteger(id) && id > 0 ? id : null;
   };
 
+  // A newly linked investment gets its price straight away (a few seconds at most); if the source is down it keeps
+  // the value you typed until the next refresh.
+  const withPrice = async <T extends { id: number; priceKind: string | null }>(repo: Parameters<typeof refreshUserPrices>[0], m: T) => {
+    if (!prices || !m.priceKind || !(await livePricesOn(repo))) return m;
+    if (!(await refreshUserPrices(repo, prices, m.id))) return m;
+    return (await repo.listManualInvestments()).find((x) => x.id === m.id) ?? m;
+  };
+
   r.get('/', wrap(async (_req, res, repo) => res.json({ investments: await repo.listManualInvestments() })));
 
   r.post('/', wrap(async (req, res, repo) => {
     const parsed = manualInvestmentSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
-    res.status(201).json(await repo.createManualInvestment(parsed.data));
+    const created = await repo.createManualInvestment(parsed.data);
+    res.status(201).json(await withPrice(repo, created));
   }));
 
   r.put('/:id', wrap(async (req, res, repo) => {
@@ -40,7 +62,7 @@ export function manualInvestmentsRouter(): Router {
     const parsed = manualInvestmentSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     const updated = await repo.updateManualInvestment(id, parsed.data);
-    return updated ? res.json(updated) : notFound(res);
+    return updated ? res.json(await withPrice(repo, updated)) : notFound(res);
   }));
 
   r.delete('/:id', wrap(async (req, res, repo) => {

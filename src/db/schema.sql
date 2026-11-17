@@ -338,3 +338,11 @@ ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_item_user_fke
 ALTER TABLE reward_entries DROP CONSTRAINT IF EXISTS reward_entries_program_user_fkey;
 ALTER TABLE reward_entries ADD CONSTRAINT reward_entries_program_user_fkey
   FOREIGN KEY (program_id, user_id) REFERENCES reward_programs (id, user_id) ON DELETE CASCADE;
+
+-- Optional market price link for a hand-added investment: a Yahoo symbol ('stock', e.g. RELIANCE.NS) or an AMFI
+-- scheme code ('mf'), with the last price fetched for it. Unlinked rows keep all four NULL and work as before.
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS price_kind TEXT CHECK (price_kind IN ('stock', 'mf'));
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS price_ref TEXT CHECK (price_ref IS NULL OR length(price_ref) BETWEEN 1 AND 40);
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS last_price NUMERIC;
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS prev_close NUMERIC;
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS price_at TIMESTAMPTZ;

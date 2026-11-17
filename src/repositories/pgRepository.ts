@@ -3,7 +3,7 @@ import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgr
 import { PHYSICAL_ASSET_TYPES } from '../domain/calculations.js';
 import type { AllocationSlice, DataSource, Holding } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
-import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
+import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type {
   AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
@@ -146,6 +146,11 @@ function toManual(r: Record<string, unknown>): ManualInvestment {
     quantity: num(r.quantity),
     investedAmount: num(r.invested_amount),
     currentValue: Number(r.current_value),
+    priceKind: (r.price_kind as ManualInvestment['priceKind']) ?? null,
+    priceRef: (r.price_ref as string | null) ?? null,
+    lastPrice: num(r.last_price),
+    prevClose: num(r.prev_close),
+    priceAt: iso(r.price_at),
     createdAt: iso(r.created_at)!,
     updatedAt: iso(r.updated_at)!,
   };
@@ -174,6 +179,11 @@ export class PgRepository implements Repository {
     } catch {
       return false;
     }
+  }
+
+  async usersWithPricedInvestments() {
+    const { rows } = await this.pool.query('SELECT DISTINCT user_id FROM manual_investments WHERE price_kind IS NOT NULL ORDER BY user_id');
+    return rows.map((r) => Number(r.user_id));
   }
 
   forUser(userId: number): UserRepository {
@@ -469,20 +479,37 @@ class PgUserRepository implements UserRepository {
 
   async createManualInvestment(m: ManualInvestmentInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value, user_id)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid],
+      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value, user_id, price_kind, price_ref)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null],
     );
     return toManual(rows[0]);
   }
 
   async updateManualInvestment(id: number, m: ManualInvestmentInput) {
     const { rows } = await this.pool.query(
+      // $8 says whether the price link is being set; when it changes, the old saved price no longer applies.
       `UPDATE manual_investments SET name = $2, asset_type = $3, quantity = $4, invested_amount = $5,
-         current_value = $6, updated_at = now() WHERE id = $1 AND user_id = $7 RETURNING *`,
-      [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid],
+         current_value = $6, updated_at = now(),
+         price_kind = CASE WHEN $8 THEN $9::text ELSE price_kind END,
+         price_ref = CASE WHEN $8 THEN $10::text ELSE price_ref END,
+         last_price = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE last_price END,
+         prev_close = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE prev_close END,
+         price_at = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE price_at END
+       WHERE id = $1 AND user_id = $7 RETURNING *`,
+      [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid,
+        m.priceKind !== undefined, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null],
     );
     return rows[0] ? toManual(rows[0]) : null;
+  }
+
+  async setManualPrice(id: number, p: ManualPrice & { currentValue: number }) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE manual_investments SET last_price = $2, prev_close = $3, price_at = $4, current_value = $5
+       WHERE id = $1 AND user_id = $6 AND price_kind IS NOT NULL`,
+      [id, p.lastPrice, p.prevClose, p.priceAt, p.currentValue, this.uid],
+    );
+    return (rowCount ?? 0) > 0;
   }
 
   async deleteManualInvestment(id: number) {

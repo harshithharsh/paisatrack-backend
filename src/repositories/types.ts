@@ -1,5 +1,5 @@
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
-import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
+import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { RewardEntryInput, RewardProgram, RewardProgramInput } from '../domain/rewards.js';
 import type {
@@ -99,6 +99,8 @@ export interface Repository extends SecretStore {
   /** The user a live session belongs to. */
   findSession(tokenHash: string, now: number): Promise<{ userId: number } | null>;
   deleteSession(tokenHash: string): Promise<void>;
+  /** Ids of users with at least one investment linked to a market price (for the price refresher; ids only). */
+  usersWithPricedInvestments(): Promise<number[]>;
 }
 
 /** One user's data. Ids belonging to other users behave as if they did not exist. */
@@ -138,6 +140,8 @@ export interface UserRepository {
   createManualInvestment(input: ManualInvestmentInput): Promise<ManualInvestment>;
   updateManualInvestment(id: number, input: ManualInvestmentInput): Promise<ManualInvestment | null>;
   deleteManualInvestment(id: number): Promise<boolean>;
+  /** Saves a fetched market price and the value it gives. false when the investment is gone. */
+  setManualPrice(id: number, price: ManualPrice & { currentValue: number }): Promise<boolean>;
 
   listManualLiabilities(): Promise<ManualLiability[]>;
   createManualLiability(input: ManualLiabilityInput): Promise<ManualLiability>;

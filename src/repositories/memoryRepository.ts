@@ -1,6 +1,6 @@
 import type { DataSource } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
-import type { ManualInvestment, ManualInvestmentInput } from '../domain/manual.js';
+import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { BudgetAccountInput, StoredBudgetAccount } from '../domain/budget.js';
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
@@ -26,6 +26,9 @@ export class MemoryRepository implements Repository {
 
   async ping() {
     return true;
+  }
+  async usersWithPricedInvestments() {
+    return [...this.stores.entries()].filter(([, s]) => s.manual.some((m) => m.priceKind)).map(([id]) => id).sort((a, b) => a - b);
   }
   forUser(userId: number) {
     let store = this.stores.get(userId);
@@ -202,15 +205,31 @@ export class MemoryUserRepository implements UserRepository {
   }
   async createManualInvestment(input: ManualInvestmentInput) {
     const now = new Date().toISOString();
-    const m = { ...input, id: this.ids.take('manual'), createdAt: now, updatedAt: now };
+    const priceKind = input.priceKind ?? null;
+    const m: ManualInvestment = {
+      ...input, priceKind, priceRef: priceKind ? (input.priceRef ?? null) : null,
+      lastPrice: null, prevClose: null, priceAt: null, id: this.ids.take('manual'), createdAt: now, updatedAt: now,
+    };
     this.manual.push(m);
     return m;
   }
   async updateManualInvestment(id: number, input: ManualInvestmentInput) {
     const m = this.manual.find((x) => x.id === id);
     if (!m) return null;
-    Object.assign(m, input, { updatedAt: new Date().toISOString() });
+    const { priceKind, priceRef, ...rest } = input;
+    Object.assign(m, rest, { updatedAt: new Date().toISOString() });
+    if (priceKind !== undefined) {
+      const ref = priceKind ? (priceRef ?? null) : null;
+      if (priceKind !== m.priceKind || ref !== m.priceRef) Object.assign(m, { lastPrice: null, prevClose: null, priceAt: null });
+      Object.assign(m, { priceKind, priceRef: ref });
+    }
     return m;
+  }
+  async setManualPrice(id: number, p: ManualPrice & { currentValue: number }) {
+    const m = this.manual.find((x) => x.id === id);
+    if (!m?.priceKind) return false;
+    Object.assign(m, p);
+    return true;
   }
   async deleteManualInvestment(id: number) {
     const before = this.manual.length;

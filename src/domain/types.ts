@@ -20,6 +20,10 @@ export interface Holding {
   dayChange?: number | null;
   /** 'manual' for investments the user added by hand; absent means it came from INDmoney. */
   source?: 'indmoney' | 'manual' | 'upstox';
+  /** Hand-added holdings linked to a market price: which kind, the last price and when it is from. */
+  priceKind?: 'stock' | 'mf';
+  lastPrice?: number | null;
+  priceAt?: string | null;
 }
 
 /** Totals over a subset of holdings (e.g. financial assets: everything except real estate and vehicles). */

@@ -16,6 +16,8 @@ import { assistantRouter } from './routes/assistant.js';
 import { settingsRouter } from './routes/settings.js';
 import type { CreateMessage } from './services/assistant.js';
 import { createFxService, type FxService } from './services/fx.js';
+import { createPriceService, type PriceService } from './services/prices.js';
+import { pricesRouter } from './routes/prices.js';
 import { createAuth } from './security/auth.js';
 import { createGoogleVerifier, type GoogleVerifier } from './security/google.js';
 import { hostCheck } from './security/hostCheck.js';
@@ -39,6 +41,8 @@ export function createApp(
     env?: NodeJS.ProcessEnv;
     /** Checks Google ID tokens (tests pass one with their own keys). Default: Google's keys, when GOOGLE_CLIENT_IDS is set. */
     googleVerifier?: GoogleVerifier;
+    /** Market prices for linked hand-added investments (tests pass a fake). */
+    prices?: PriceService;
   } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
@@ -68,7 +72,9 @@ export function createApp(
   // INDmoney access is read-only: there are no trade, order or transfer routes.
   // The only writes are to this app's own tables (goals, manual investments, manual liabilities, budget, settings).
   // The assistant sends budget data to Anthropic's API only when you have added your own API key in Settings.
-  app.use('/api/investments/manual', manualInvestmentsRouter());
+  const prices = options.prices ?? createPriceService();
+  app.use('/api/investments/manual', manualInvestmentsRouter(prices));
+  app.use('/api/prices', pricesRouter(prices));
   app.use('/api/liabilities/manual', manualLiabilitiesRouter());
   app.use('/api/rewards', rewardsRouter(options.today));
   const budget = budgetRouter({ dataSource: source.dataSource, fx: options.fx ?? createFxService() });
@@ -86,5 +92,5 @@ export function createApp(
   app.use('/api', apiRouter({ config, db: repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);
-  return { app, sync, source };
+  return { app, sync, source, prices };
 }
