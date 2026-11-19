@@ -1,5 +1,7 @@
 import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
+import type { GoalWriter } from '../routes/goals.js';
+import type { PriceService } from './prices.js';
 import { callTool, contextNote, MAX_ROUNDS, SYSTEM, TOO_MANY_STEPS, TOOLS, toolbox, type AssistantChange } from './assistant.js';
 
 /** Google's Gemini API (generateContent). Called with plain fetch; the key goes in the x-goog-api-key header. */
@@ -109,8 +111,10 @@ type Candidate = { content?: GeminiContent; finishReason?: string };
 type GenerateResponse = { candidates?: Candidate[]; promptFeedback?: { blockReason?: string } };
 
 /** One user turn with Gemini: same tools, same rules and same Undo records as the Claude assistant. */
-export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, budget, history, today = new Date(), overview }: {
+export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, budget, history, today = new Date(), overview, goals, prices }: {
   overview?: () => Promise<unknown>;
+  goals?: GoalWriter;
+  prices?: PriceService;
   fetchFn?: Fetch;
   apiKey: string;
   model: string;
@@ -122,7 +126,7 @@ export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, b
 }): Promise<{ messages: GeminiContent[]; reply: string; changes: AssistantChange[] }> {
   const contents = [...history];
   const changes: AssistantChange[] = [];
-  const run = toolbox(repo, budget, changes, overview);
+  const run = toolbox(repo, budget, changes, overview, goals, prices);
   const systemInstruction = { parts: [{ text: `${SYSTEM}\n\n${contextNote(today, notes)}` }] };
 
   for (let round = 0; round < MAX_ROUNDS; round++) {

@@ -10,6 +10,8 @@ import { BRIEF_KEY, BriefError, briefFacts, storedBrief, writeBrief, type Brief 
 import { anthropicCreate, runAssistant, type CreateMessage } from '../services/assistant.js';
 import { GeminiError, runGemini, type GeminiContent } from '../services/gemini.js';
 import type { BudgetRouter } from './budget.js';
+import type { GoalWriter } from './goals.js';
+import type { PriceService } from '../services/prices.js';
 import type { SecretBox } from '../security/crypto.js';
 import { geminiProblem, readAssistantSettings } from './settings.js';
 
@@ -28,9 +30,13 @@ const geminiChat = z.object({
 
 
 /** The in-app assistant: records transactions and answers budget questions through Claude. */
-export function assistantRouter({ budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box, owner }: {
+export function assistantRouter({ budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box, owner, goals, prices }: {
+  /** Stock and fund search and live prices, for holdings Rupa adds. */
+  prices?: PriceService;
   /** The owner's data: other accounts without their own key use the owner's. */
   owner?: UserRepository;
+  /** Lets Rupa read, add and change goals with the Goals page's rules. */
+  goals?: GoalWriter;
   budget: BudgetRouter;
   dataSource: DataSource;
   createClient?: (apiKey: string) => CreateMessage;
@@ -99,7 +105,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
       }
       try {
         const result = await runGemini({
-          fetchFn: geminiFetch, apiKey: settings.gemini.apiKey, model: settings.gemini.model, notes: settings.notes, repo, budget, history, today: today(), overview,
+          fetchFn: geminiFetch, apiKey: settings.gemini.apiKey, model: settings.gemini.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices,
         });
         res.locals.logged = { changes: result.changes.length };
         return res.json({ provider: 'gemini', ...result, messages: withoutFileData(result.messages) });
@@ -125,7 +131,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
 
     try {
       const result = await runAssistant({
-        create: createClient(settings.apiKey), model: settings.model, notes: settings.notes, repo, budget, history, today: today(), overview,
+        create: createClient(settings.apiKey), model: settings.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices,
       });
       res.locals.logged = { changes: result.changes.length };
       res.json({ provider: 'anthropic', ...result, messages: withoutFileData(result.messages) });

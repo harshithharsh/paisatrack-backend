@@ -26,6 +26,16 @@ export const manualInvestmentSchema = z.object({
 });
 
 
+/**
+ * A newly linked investment gets its price straight away (a few seconds at most); if the source is down it keeps
+ * the value you typed until the next refresh. Used by the API and by Rupa.
+ */
+export async function withLivePrice<T extends { id: number; priceKind: string | null }>(repo: Parameters<typeof refreshUserPrices>[0], prices: PriceService | undefined, m: T): Promise<T> {
+  if (!prices || !m.priceKind || !(await livePricesOn(repo))) return m;
+  if (!(await refreshUserPrices(repo, prices, m.id))) return m;
+  return ((await repo.listManualInvestments()).find((x) => x.id === m.id) as unknown as T) ?? m;
+}
+
 /** CRUD for hand-entered investments. These are this app's own records; nothing is sent to INDmoney. */
 export function manualInvestmentsRouter(prices?: PriceService): Router {
   const r = Router();
@@ -39,13 +49,7 @@ export function manualInvestmentsRouter(prices?: PriceService): Router {
     return Number.isInteger(id) && id > 0 ? id : null;
   };
 
-  // A newly linked investment gets its price straight away (a few seconds at most); if the source is down it keeps
-  // the value you typed until the next refresh.
-  const withPrice = async <T extends { id: number; priceKind: string | null }>(repo: Parameters<typeof refreshUserPrices>[0], m: T) => {
-    if (!prices || !m.priceKind || !(await livePricesOn(repo))) return m;
-    if (!(await refreshUserPrices(repo, prices, m.id))) return m;
-    return (await repo.listManualInvestments()).find((x) => x.id === m.id) ?? m;
-  };
+  const withPrice = <T extends { id: number; priceKind: string | null }>(repo: Parameters<typeof refreshUserPrices>[0], m: T) => withLivePrice(repo, prices, m);
 
   r.get('/', wrap(async (_req, res, repo) => res.json({ investments: await repo.listManualInvestments() })));
 

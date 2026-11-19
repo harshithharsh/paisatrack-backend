@@ -63,16 +63,26 @@ type ParsedGoal = z.infer<typeof goalSchema>;
 export const localToday = () => new Date().toLocaleDateString('en-CA');
 
 
+export type GoalResult =
+  | { ok: true; goal: Goal }
+  | { ok: false; status: number; code: string; message: string; fields?: Record<string, string[] | undefined> };
+/** Reading and saving goals with the same rules as the Goals page, for other parts of the app (Rupa). */
+export interface GoalWriter {
+  list: (repo: UserRepository) => Promise<Record<string, unknown>>;
+  create: (repo: UserRepository, body: unknown) => Promise<GoalResult>;
+  update: (repo: UserRepository, id: number, body: unknown) => Promise<GoalResult>;
+}
+export type GoalsRouter = Router & { writer: GoalWriter };
+
 export function goalsRouter({ dataSource, today = localToday }: {
   dataSource: DataSource;
   today?: () => string;
-}): Router {
+}): GoalsRouter {
   const r = Router();
 
-  const invalid = (res: Response, err: z.ZodError) =>
-    res.status(400).json({
-      error: { code: 'invalid_goal', message: err.issues[0]?.message ?? 'Invalid goal', fields: err.flatten().fieldErrors },
-    });
+  const invalidResult = (err: z.ZodError): GoalResult => ({
+    ok: false, status: 400, code: 'invalid_goal', message: err.issues[0]?.message ?? 'Invalid goal', fields: err.flatten().fieldErrors,
+  });
   const idOf = (req: Request) => {
     const id = Number(req.params.id);
     return Number.isInteger(id) && id > 0 ? id : null;
@@ -127,7 +137,8 @@ export function goalsRouter({ dataSource, today = localToday }: {
     });
   };
 
-  r.get('/', wrap(async (_req, res, repo) => {
+  /** Every goal with its progress, plus what a goal can count (asset types, holdings, debts, Budget lines). */
+  const list = async (repo: UserRepository) => {
     const [stored, view, debts, { categories, items }] = await Promise.all([
       repo.listGoals(), portfolioView(repo, dataSource), debtsNow(repo), repo.getBudgetPlan(),
     ]);
@@ -140,7 +151,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
         goals.push((await repo.updateGoal(g.id, g, { startAmount: amountCounting(g, holdings), startDate: g.startDate })) ?? g);
       } else goals.push(g);
     }
-    res.json({
+    return {
       dataSource,
       asOf: snap?.capturedAt ?? null,
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
@@ -164,25 +175,26 @@ export function goalsRouter({ dataSource, today = localToday }: {
           return { id: i.id, name: i.name, planned: i.planned, category: c?.name ?? '', kind: c?.kind ?? 'expense' };
         })
         .sort((a, b) => Number(/debt|emi|loan/i.test(b.category)) - Number(/debt|emi|loan/i.test(a.category))),
-    });
-  }));
+    };
+  };
 
-  r.post('/', wrap(async (req, res, repo) => {
-    const parsed = goalSchema.safeParse(req.body);
-    if (!parsed.success) return invalid(res, parsed.error);
+  /** Creates a goal from an API body (the Goals page and Rupa both use this). */
+  const create = async (repo: UserRepository, body: unknown): Promise<GoalResult> => {
+    const parsed = goalSchema.safeParse(body);
+    if (!parsed.success) return invalidResult(parsed.error);
     const prepared = await prepare(repo, parsed.data);
-    if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
-    res.status(201).json(await repo.createGoal(prepared.input, prepared.baseline));
-  }));
+    if ('error' in prepared) return { ok: false, status: 400, code: 'nothing_to_pay', message: prepared.error ?? 'Nothing to pay off' };
+    return { ok: true, goal: await repo.createGoal(prepared.input, prepared.baseline) };
+  };
 
-  r.put('/:id', wrap(async (req, res, repo) => {
-    const id = idOf(req);
-    if (!id) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
-    const parsed = goalSchema.safeParse(req.body);
-    if (!parsed.success) return invalid(res, parsed.error);
+  /** Replaces a goal's settings from an API body (the Goals page and Rupa both use this). */
+  const update = async (repo: UserRepository, id: number, body: unknown): Promise<GoalResult> => {
+    const notFound = { ok: false, status: 404, code: 'not_found', message: 'Goal not found' } as const;
+    const parsed = goalSchema.safeParse(body);
+    if (!parsed.success) return invalidResult(parsed.error);
     const existing = (await repo.listGoals()).find((g) => g.id === id);
-    if (!existing) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
-    if (existing.closedAt) return res.status(409).json({ error: { code: 'closed', message: 'Reopen this goal before editing it.' } });
+    if (!existing) return notFound;
+    if (existing.closedAt) return { ok: false, status: 409, code: 'closed', message: 'Reopen this goal before editing it.' };
     // Changing what counts toward a goal restarts its pace (and a pay-off goal's target) from today.
     const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
     const g = parsed.data.kind === 'receive' ? { ...parsed.data, assetTypes: [], holdings: [], liabilities: [] } : parsed.data;
@@ -201,11 +213,27 @@ export function goalsRouter({ dataSource, today = localToday }: {
       });
     } else {
       const prepared = await prepare(repo, g);
-      if ('error' in prepared) return res.status(400).json({ error: { code: 'nothing_to_pay', message: prepared.error } });
+      if ('error' in prepared) return { ok: false, status: 400, code: 'nothing_to_pay', message: prepared.error ?? 'Nothing to pay off' };
       goal = await repo.updateGoal(id, prepared.input, prepared.baseline);
     }
-    if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
-    res.json(goal);
+    return goal ? { ok: true, goal } : notFound;
+  };
+
+  const send = (res: Response, r: GoalResult, created = false) =>
+    r.ok
+      ? res.status(created ? 201 : 200).json(r.goal)
+      : res.status(r.status).json({ error: { code: r.code, message: r.message, ...(r.fields ? { fields: r.fields } : {}) } });
+
+  r.get('/', wrap(async (_req, res, repo) => {
+    res.json(await list(repo));
+  }));
+
+  r.post('/', wrap(async (req, res, repo) => send(res, await create(repo, req.body), true)));
+
+  r.put('/:id', wrap(async (req, res, repo) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
+    send(res, await update(repo, id, req.body));
   }));
 
   r.post('/:id/close', wrap(async (req, res, repo) => {
@@ -247,5 +275,5 @@ export function goalsRouter({ dataSource, today = localToday }: {
     res.status(204).end();
   }));
 
-  return r;
+  return Object.assign(r, { writer: { list, create, update } });
 }

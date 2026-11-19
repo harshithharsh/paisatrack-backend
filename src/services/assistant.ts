@@ -3,6 +3,11 @@ import { z } from 'zod';
 import { monthOf } from '../domain/budget.js';
 import type { UserRepository } from '../repositories/types.js';
 import { accountSchema, checkTransaction, itemSchema, type BudgetRouter } from '../routes/budget.js';
+import type { GoalResult, GoalWriter } from '../routes/goals.js';
+import { manualInvestmentSchema, withLivePrice } from '../routes/manualInvestments.js';
+import type { ManualInvestment } from '../domain/manual.js';
+import type { PriceService } from './prices.js';
+import type { Goal } from '../domain/goals.js';
 import type { AssistantModel } from '../routes/settings.js';
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
@@ -34,6 +39,8 @@ const SYSTEM = `You are Rupa, the assistant inside PaisaTrack, the user's person
 
 How to work:
 - Call get_budget for the month first to find category, line and account ids. Never guess an id.
+- Holdings added by hand (no INDmoney sync needed): use add_investment and update_investment. For a listed stock or mutual fund, look it up with find_stock_or_fund and link it with units so its value follows the market; otherwise use the value the user gives. Ask for the units, amount invested or current value if they are missing.
+- Goals: call get_goals first. To add one, pick the kind (save toward a target, pay off debts, or receive money owed), the target and date, and what counts toward it; ask one short question if the target, date or what counts is unclear. To change one, send only what changes.
 - Setting up a budget (for the user or someone they help): create the categories with add_budget_category and their lines with add_budget_line, using the amounts the user gives. If the user gives a whole plan, propose the categories and lines in one short list and create them once they agree.
 - For questions about goals, investments, net worth, debts or risks, call get_overview and answer from it. "What is left" means what remains of this month's budget: planned minus recorded, overall and for the lines that matter. For "any risk", name what stands out, most important first (goals behind, dues or loans closing soon, spending over plan, one asset class dominating, large losses), each with its number; say so plainly if nothing does.
 - The user may attach files: bank statements, bills, receipts, screenshots, documents. Read them to find the entries or to answer the question. If a file holds more than about 10 entries, list what you found and ask before recording them.
@@ -147,6 +154,96 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
     },
   },
   {
+    name: 'list_investments',
+    description: 'The investments the user added by hand (not synced from INDmoney or Upstox): id, name, asset type, units, invested, current value and any live-price link. Use it before changing one.',
+    input_schema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'find_stock_or_fund',
+    description: 'Search Indian stocks (NSE/BSE) and mutual funds by name, to link a hand-added holding to its live price. Returns kind ("stock" or "mf"), ref and name. Search only the fund or company name, never anything about the user.',
+    input_schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+  },
+  {
+    name: 'add_investment',
+    description: 'Add a holding by hand, without syncing: e.g. a mutual fund, stock, FD, PPF, gold, real estate. For a listed stock or mutual fund, find it with find_stock_or_fund and pass price_kind and price_ref with units so its value follows the market. Use the asset type names the user already has where one fits (get_overview lists them).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        asset_type: { type: 'string', description: 'e.g. Mutual Funds, Indian Stocks, Fixed Deposits, PPF, Gold, Real Estate' },
+        units: { type: 'number', description: 'Units or shares held; required when linked to a price' },
+        invested_amount: { type: 'number', description: 'Rupees put in (cost); leave out if unknown' },
+        current_value: { type: 'number', description: 'Rupees it is worth today; for a linked holding, the best estimate (the live price replaces it)' },
+        price_kind: { type: 'string', enum: ['stock', 'mf'] },
+        price_ref: { type: 'string' },
+      },
+      required: ['name', 'asset_type', 'current_value'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_investment',
+    description: 'Change a hand-added holding: send its id (from list_investments) and only what changes, e.g. units after buying more, invested amount, or current value.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' },
+        name: { type: 'string' },
+        asset_type: { type: 'string' },
+        units: { type: 'number' },
+        invested_amount: { type: 'number' },
+        current_value: { type: 'number' },
+        price_kind: { type: 'string', enum: ['stock', 'mf'] },
+        price_ref: { type: 'string' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_goals',
+    description: 'Every goal with its id, kind, target, date, progress and status, plus what a goal can count: asset types, holdings (with keys), debts (with keys) and Budget lines (with ids). Call it before adding or changing a goal; never guess an id or key.',
+    input_schema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'add_goal',
+    description: 'Create a goal. kind "save": reach target_amount by target_date from the chosen asset_types and/or holding_keys. kind "payoff": clear the chosen liability_keys (the target is what they owe now; no target_amount). kind "receive": collect target_amount on the chosen income budget_line_ids. Confirm the details with the user first if anything is unclear.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        kind: { type: 'string', enum: ['save', 'payoff', 'receive'] },
+        target_amount: { type: 'number', description: 'Rupees; not for payoff' },
+        target_date: { type: 'string', description: 'YYYY-MM-DD' },
+        asset_types: { type: 'array', items: { type: 'string' } },
+        holding_keys: { type: 'array', items: { type: 'string' } },
+        liability_keys: { type: 'array', items: { type: 'string' } },
+        budget_line_ids: { type: 'array', items: { type: 'integer' } },
+      },
+      required: ['name', 'kind', 'target_date'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_goal',
+    description: 'Change a goal: send its id and only the fields that change (name, target_amount, target_date, what it counts). Changing what a goal counts restarts its pace from today.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer' },
+        name: { type: 'string' },
+        target_amount: { type: 'number' },
+        target_date: { type: 'string', description: 'YYYY-MM-DD' },
+        asset_types: { type: 'array', items: { type: 'string' } },
+        holding_keys: { type: 'array', items: { type: 'string' } },
+        liability_keys: { type: 'array', items: { type: 'string' } },
+        budget_line_ids: { type: 'array', items: { type: 'integer' } },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'add_budget_category',
     description: 'Create a new income or expense category (e.g. "Housing", "Salary"). Use it when the user is setting up a budget or asks for a category that does not exist yet; check get_budget first so you do not make a duplicate. Then add its lines with add_budget_line.',
     input_schema: {
@@ -183,6 +280,17 @@ const inputs = {
   id: z.object({ id: z.number().int() }),
   balance: z.object({ account_id: z.number().int(), balance: z.number() }),
   line: z.object({ category_id: z.number().int(), name: z.string(), planned: z.number() }),
+  search: z.object({ query: z.string().trim().min(2).max(80) }),
+  investment: z.object({
+    id: z.number().int().optional(), name: z.string().optional(), asset_type: z.string().optional(), units: z.number().nullable().optional(),
+    invested_amount: z.number().nullable().optional(), current_value: z.number().optional(),
+    price_kind: z.enum(['stock', 'mf']).nullable().optional(), price_ref: z.string().nullable().optional(),
+  }),
+  goal: z.object({
+    id: z.number().int().optional(), name: z.string().optional(), kind: z.enum(['save', 'payoff', 'receive']).optional(),
+    target_amount: z.number().optional(), target_date: z.string().optional(), asset_types: z.array(z.string()).optional(),
+    holding_keys: z.array(z.string()).optional(), liability_keys: z.array(z.string()).optional(), budget_line_ids: z.array(z.number().int()).optional(),
+  }),
   category: z.object({ name: z.string().trim().min(1, 'name is required').max(120), kind: z.enum(['income', 'expense']) }),
 };
 
@@ -195,7 +303,48 @@ const txnBody = (t: { date: string; amount: number; categoryId: number; itemId: 
 class ToolError extends Error {}
 
 /** Runs the tools against this app's own data, collecting what changed. */
-function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantChange[], overview?: () => Promise<unknown>) {
+function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantChange[], overview?: () => Promise<unknown>, goals?: GoalWriter, prices?: PriceService) {
+  /** A hand-added investment as the API takes it, from the tool's fields over its current settings. */
+  const investmentBody = (i: z.infer<typeof inputs.investment>, base?: ManualInvestment) => {
+    const parsed = manualInvestmentSchema.safeParse({
+      name: i.name ?? base?.name,
+      assetType: i.asset_type ?? base?.assetType,
+      quantity: i.units !== undefined ? i.units : base?.quantity ?? null,
+      investedAmount: i.invested_amount !== undefined ? i.invested_amount : base?.investedAmount ?? null,
+      currentValue: i.current_value ?? base?.currentValue,
+      priceKind: i.price_kind !== undefined ? i.price_kind : base?.priceKind ?? null,
+      priceRef: i.price_ref !== undefined ? i.price_ref : base?.priceRef ?? null,
+    });
+    if (!parsed.success) throw new ToolError(parsed.error.issues.map((x) => `${x.path.join('.')}: ${x.message}`).join('; '));
+    return parsed.data;
+  };
+  const undoInvestment = (m: ManualInvestment) => ({
+    name: m.name, assetType: m.assetType, quantity: m.quantity, investedAmount: m.investedAmount, currentValue: m.currentValue,
+    priceKind: m.priceKind, priceRef: m.priceRef,
+  });
+  /** A goal as the Goals API takes it, from the tool's fields over the goal's current settings. */
+  const goalBody = async (i: z.infer<typeof inputs.goal>, base?: Goal) => {
+    const options = (await goals!.list(repo)) as { availableHoldings: { key: string; name: string; assetType: string }[]; availableLiabilities: { key: string; name: string; kind: string }[] };
+    const pick = <T extends { key: string }>(keys: string[], from: T[], what: string) => keys.map((k) => {
+      const found = from.find((x) => x.key === k);
+      if (!found) throw new ToolError(`No ${what} with key ${k}: call get_goals for the keys`);
+      return found;
+    });
+    return {
+      name: i.name ?? base?.name,
+      kind: i.kind ?? base?.kind ?? 'save',
+      targetAmount: i.target_amount ?? (base && base.kind !== 'payoff' ? base.targetAmount : undefined),
+      targetDate: i.target_date ?? base?.targetDate,
+      assetTypes: i.asset_types ?? base?.assetTypes ?? [],
+      holdings: i.holding_keys ? pick(i.holding_keys, options.availableHoldings, 'holding').map((h) => ({ key: h.key, name: h.name, assetType: h.assetType })) : base?.holdings ?? [],
+      liabilities: i.liability_keys ? pick(i.liability_keys, options.availableLiabilities, 'debt').map((l) => ({ key: l.key, name: l.name, kind: l.kind })) : base?.liabilities ?? [],
+      budgetItemIds: i.budget_line_ids ?? base?.budgetItemIds ?? [],
+    };
+  };
+  const goalOrError = (r: GoalResult) => {
+    if (!r.ok) throw new ToolError(r.message);
+    return r.goal;
+  };
   type View = { categories: { id: number; name: string; kind: string; planned: number; actual: number; items: { id: number; name: string; planned: number; actual: number }[] }[]; accounts: { id: number | null; kind: string; name: string; currency: string; balance: number | null; balanceInr: number | null }[]; transactions: { id: number; date: string; amount: number; currency: string; foreignAmount: number | null; categoryId: number; itemId: number | null; account: { kind: string; name: string } | null; description: string | null }[]; totals: unknown; fx: unknown };
   const viewOf = async (month: string) => (await budget.view(repo, month)) as unknown as View;
   const names = async () => {
@@ -297,6 +446,53 @@ function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantC
         });
         return { id: saved.id, name: saved.name, balance: saved.balance };
       }
+      case 'list_investments':
+        return { investments: await repo.listManualInvestments() };
+      case 'find_stock_or_fund': {
+        if (!prices) throw new ToolError('Price search is not available here.');
+        const matches = await prices.search(inputs.search.parse(raw).query);
+        return matches.length ? { matches: matches.slice(0, 8) } : { matches: [], note: 'Nothing found: try a shorter name' };
+      }
+      case 'add_investment': {
+        const i = inputs.investment.parse(raw);
+        const made = await withLivePrice(repo, prices, await repo.createManualInvestment(investmentBody(i)));
+        changes.push({ summary: `Added holding “${made.name}” · ${made.assetType} · ${inr(made.currentValue)}`, undo: { method: 'DELETE', path: `/investments/manual/${made.id}` } });
+        return made;
+      }
+      case 'update_investment': {
+        const i = inputs.investment.parse(raw);
+        const before = i.id ? (await repo.listManualInvestments()).find((m) => m.id === i.id) : undefined;
+        if (!before) throw new ToolError(`No hand-added investment ${i.id}: call list_investments for the ids`);
+        const undoBody = undoInvestment(before); // taken before saving: the stored record may change in place
+        const saved = await repo.updateManualInvestment(before.id, investmentBody(i, before));
+        if (!saved) throw new ToolError(`No hand-added investment ${i.id}`);
+        const made = await withLivePrice(repo, prices, saved);
+        changes.push({ summary: `Changed holding “${made.name}” · ${inr(made.currentValue)}`, undo: { method: 'PUT', path: `/investments/manual/${made.id}`, body: undoBody } });
+        return made;
+      }
+      case 'get_goals': {
+        if (!goals) throw new ToolError('Goals are not available here.');
+        return goals.list(repo);
+      }
+      case 'add_goal': {
+        if (!goals) throw new ToolError('Goals are not available here.');
+        const goal = goalOrError(await goals.create(repo, await goalBody(inputs.goal.parse(raw))));
+        changes.push({ summary: `Added goal “${goal.name}” · ${inr(goal.targetAmount)} by ${goal.targetDate}`, undo: { method: 'DELETE', path: `/goals/${goal.id}` } });
+        return goal;
+      }
+      case 'update_goal': {
+        if (!goals) throw new ToolError('Goals are not available here.');
+        const i = inputs.goal.parse(raw);
+        const before = i.id ? (await repo.listGoals()).find((g) => g.id === i.id) : undefined;
+        if (!before) throw new ToolError(`No goal ${i.id}: call get_goals for the ids`);
+        const undoBody = await goalBody({}, before); // taken before saving: the stored goal may change in place
+        const goal = goalOrError(await goals.update(repo, before.id, await goalBody({ ...i, kind: undefined }, before)));
+        changes.push({
+          summary: `Changed goal “${goal.name}” · ${inr(goal.targetAmount)} by ${goal.targetDate}`,
+          undo: { method: 'PUT', path: `/goals/${goal.id}`, body: undoBody },
+        });
+        return goal;
+      }
       case 'add_budget_category': {
         const i = inputs.category.parse(raw);
         let category;
@@ -357,9 +553,13 @@ export function webSearch(model: AssistantModel): Anthropic.Beta.BetaToolUnion {
 }
 
 /** One user turn: Claude reads and changes the budget through the tools until it has an answer. */
-export async function runAssistant({ create, model, notes, repo, budget, history, today = new Date(), overview }: {
+export async function runAssistant({ create, model, notes, repo, budget, history, today = new Date(), overview, goals, prices }: {
   /** Supplies get_overview (the portfolio, goals and debts). */
   overview?: () => Promise<unknown>;
+  /** Stock and fund search, and live prices for hand-added holdings. */
+  prices?: PriceService;
+  /** Reads and saves goals with the Goals page's rules. */
+  goals?: GoalWriter;
   create: CreateMessage;
   model: AssistantModel;
   notes: string;
@@ -370,7 +570,7 @@ export async function runAssistant({ create, model, notes, repo, budget, history
 }): Promise<ChatResult> {
   const messages = [...history];
   const changes: AssistantChange[] = [];
-  const run = toolbox(repo, budget, changes, overview);
+  const run = toolbox(repo, budget, changes, overview, goals, prices);
   const system: Anthropic.Beta.BetaTextBlockParam[] = [
     { type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } },
     { type: 'text', text: contextNote(today, notes) },
