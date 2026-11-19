@@ -286,13 +286,9 @@ describe.each(backends)('two users, $name', ({ make }) => {
 
   it('settings, notes, saved keys and hidden holdings are each person’s own', async () => {
     const { a, b } = await world({ ANTHROPIC_API_KEY: KEY });
-    // The backend's own key is the owner's: the guest has none until they add theirs.
+    // One key for every account: the guest uses the owner's, but sees none of it.
     expect((await a.get('/settings/assistant')).body.apiKey).toEqual({ configured: true, source: 'environment', last4: '1234' });
-    expect((await b.get('/settings/assistant')).body.apiKey).toEqual({ configured: false, source: null, last4: null });
-    const noKey = await b.post('/assistant/chat', { messages: [{ role: 'user', content: 'hi' }] });
-    expect(noKey.status).toBe(409);
-    expect(noKey.body.error.code).toBe('no_api_key');
-    expect((await b.post('/assistant/brief')).body.error.code).toBe('no_api_key');
+    expect((await b.get('/settings/assistant')).body.apiKey).toEqual({ configured: true, source: 'shared', last4: null });
 
     await a.put('/settings/assistant', { notes: 'OWNERDATA Anjith = Anju', model: 'claude-haiku-5-5', provider: 'gemini' });
     await b.put('/settings/assistant', { notes: 'GUESTDATA Ravi = landlord', apiKey: `${KEY}zzzz` });

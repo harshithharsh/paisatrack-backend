@@ -26,7 +26,7 @@ export const ASSISTANT_MODELS = [
 export type AssistantModel = (typeof ASSISTANT_MODELS)[number]['id'];
 export const DEFAULT_MODEL: AssistantModel = 'claude-opus-5-5';
 
-type KeySource = 'settings' | 'environment' | null;
+type KeySource = 'settings' | 'environment' | 'shared' | null;
 
 export interface AssistantSettings {
   provider: Provider;
@@ -58,10 +58,15 @@ async function readApiKey(repo: UserRepository, key: string, box?: SecretBox): P
 }
 
 /**
- * A key typed in Settings wins. The backend's own keys (ANTHROPIC_API_KEY / GEMINI_API_KEY in its environment) are the
- * owner's: only the owner falls back to them, so other users never spend on the owner's key.
+ * A key typed in Settings wins. Otherwise the owner falls back to the backend's own keys (ANTHROPIC_API_KEY /
+ * GEMINI_API_KEY in its environment), and every other account uses the owner's key (the owner's Settings key, else
+ * the backend's): one key for all accounts, billed to the owner. `owner` is the owner's repository; without it,
+ * other accounts get no shared key.
  */
-export async function readAssistantSettings(repo: UserRepository, env: NodeJS.ProcessEnv = process.env, box?: SecretBox): Promise<AssistantSettings> {
+export async function readAssistantSettings(repo: UserRepository, env: NodeJS.ProcessEnv = process.env, box?: SecretBox, owner?: UserRepository): Promise<AssistantSettings> {
+  const shared = repo.userId !== OWNER_ID && owner
+    ? await Promise.all([readApiKey(owner, SETTING_KEYS.apiKey, box), readApiKey(owner, SETTING_KEYS.geminiApiKey, box)])
+    : [null, null];
   const [provider, stored, model, gStored, gModel, notes] = await Promise.all([
     repo.getSetting(SETTING_KEYS.provider),
     readApiKey(repo, SETTING_KEYS.apiKey, box),
@@ -70,15 +75,18 @@ export async function readAssistantSettings(repo: UserRepository, env: NodeJS.Pr
     repo.getSetting(SETTING_KEYS.geminiModel),
     repo.getSetting(SETTING_KEYS.notes),
   ]);
-  const key = (saved: string | null, fromEnv: string | undefined) => {
-    const e = (repo.userId === OWNER_ID && fromEnv?.trim()) || null;
-    return { apiKey: saved ?? e, apiKeySource: (saved ? 'settings' : e ? 'environment' : null) as KeySource };
+  const key = (saved: string | null, fromEnv: string | undefined, ownerKey: string | null) => {
+    if (saved) return { apiKey: saved, apiKeySource: 'settings' as KeySource };
+    const e = fromEnv?.trim() || null;
+    if (repo.userId === OWNER_ID) return { apiKey: e, apiKeySource: (e ? 'environment' : null) as KeySource };
+    const s = owner ? ownerKey ?? e : null;
+    return { apiKey: s, apiKeySource: (s ? 'shared' : null) as KeySource };
   };
   return {
     provider: provider === 'gemini' ? 'gemini' : 'anthropic',
-    ...key(stored, env.ANTHROPIC_API_KEY),
+    ...key(stored, env.ANTHROPIC_API_KEY, shared[0]),
     model: ASSISTANT_MODELS.some((m) => m.id === model) ? (model as AssistantModel) : DEFAULT_MODEL,
-    gemini: { ...key(gStored, env.GEMINI_API_KEY), model: gModel },
+    gemini: { ...key(gStored, env.GEMINI_API_KEY, shared[1]), model: gModel },
     notes: notes ?? '',
   };
 }
@@ -116,11 +124,12 @@ export function geminiProblem(err: GeminiError): { status: number; code: string;
 }
 
 /** Settings for the assistant. API keys are write-only: responses say only whether one is set and its last 4 characters. */
-export function settingsRouter(env: NodeJS.ProcessEnv = process.env, fetchFn: typeof fetch = fetch, box?: SecretBox): Router {
+export function settingsRouter(env: NodeJS.ProcessEnv = process.env, fetchFn: typeof fetch = fetch, box?: SecretBox, owner?: UserRepository): Router {
   const r = Router();
-  const keyView = (k: string | null, source: KeySource) => ({ configured: k !== null, source, last4: k ? k.slice(-4) : null });
+  // A shared key is the owner's: other accounts see only that one is set, not any of it.
+  const keyView = (k: string | null, source: KeySource) => ({ configured: k !== null, source, last4: k && source !== 'shared' ? k.slice(-4) : null });
   const view = async (repo: UserRepository) => {
-    const s = await readAssistantSettings(repo, env, box);
+    const s = await readAssistantSettings(repo, env, box, owner);
     return {
       provider: s.provider,
       apiKey: keyView(s.apiKey, s.apiKeySource),
@@ -152,7 +161,7 @@ export function settingsRouter(env: NodeJS.ProcessEnv = process.env, fetchFn: ty
 
   /** The Gemini models your key can use. Picks one for you the first time (a "flash" model). */
   r.get('/assistant/gemini-models', wrap(async (_req, res, repo) => {
-    const s = await readAssistantSettings(repo, env, box);
+    const s = await readAssistantSettings(repo, env, box, owner);
     if (!s.gemini.apiKey) return res.status(409).json({ error: { code: 'no_api_key', message: 'Add your Gemini API key first.' } });
     try {
       const models = await listGeminiModels(fetchFn, s.gemini.apiKey);

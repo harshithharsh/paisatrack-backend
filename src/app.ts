@@ -86,8 +86,8 @@ export function createApp(
   } catch {
     box = undefined;
   }
-  app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box));
-  app.use('/api/assistant', assistantRouter({ budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box }));
+  app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box, repo.forUser(OWNER_ID)));
+  app.use('/api/assistant', assistantRouter({ budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box, owner: repo.forUser(OWNER_ID) }));
   app.use('/api/goals', goalsRouter({ dataSource: source.dataSource, today: options.today }));
   app.use('/api', apiRouter({ config, db: repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));

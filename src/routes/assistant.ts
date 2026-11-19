@@ -3,7 +3,7 @@ import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { logger } from '../logger.js';
 import type { DataSource } from '../domain/types.js';
-import { OWNER_ID } from '../repositories/types.js';
+import { OWNER_ID, type UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
 import { AttachmentError, claudeContent, geminiParts, readAttachments, withoutFileData, type ReadAttachment } from '../services/attachments.js';
 import { BRIEF_KEY, BriefError, briefFacts, storedBrief, writeBrief, type Brief } from '../services/brief.js';
@@ -28,7 +28,9 @@ const geminiChat = z.object({
 
 
 /** The in-app assistant: records transactions and answers budget questions through Claude. */
-export function assistantRouter({ budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box }: {
+export function assistantRouter({ budget, dataSource, createClient = anthropicCreate, geminiFetch = fetch, env = process.env, today = () => new Date(), box, owner }: {
+  /** The owner's data: other accounts without their own key use the owner's. */
+  owner?: UserRepository;
   budget: BudgetRouter;
   dataSource: DataSource;
   createClient?: (apiKey: string) => CreateMessage;
@@ -55,7 +57,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
   };
 
   r.post('/chat', wrap(async (req, res, repo) => {
-    const settings = await readAssistantSettings(repo, env, box);
+    const settings = await readAssistantSettings(repo, env, box, owner);
     // One line per message: which provider and model, how long, and the outcome. Never the text or the key.
     const started = Date.now();
     const model = settings.provider === 'gemini' ? settings.gemini.model : settings.model;
@@ -136,7 +138,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
   r.get('/brief', wrap(async (_req, res, repo) => res.json({ brief: await storedBrief(repo) })));
 
   r.post('/brief', wrap(async (_req, res, repo) => {
-    const settings = await readAssistantSettings(repo, env, box);
+    const settings = await readAssistantSettings(repo, env, box, owner);
     const started = Date.now();
     const model = settings.provider === 'gemini' ? settings.gemini.model : settings.model;
     res.on('finish', () => {
