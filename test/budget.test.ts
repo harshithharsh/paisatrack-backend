@@ -93,7 +93,7 @@ describe('budget API', () => {
     const living = catNamed(b, 'Daily Living (variable)');
     const groceries = lineNamed(b, 'Groceries & household');
     const salary = lineNamed(b, 'Salary (in hand)');
-    const add = (body: object) => request(app).post('/api/budget/transactions').send(body);
+    const add = (body: object) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, ...body });
     const bank = { kind: 'bank', name: 'HDFC Bank' };
     expect((await add({ date: '2026-10-03', amount: 1200, categoryId: living.id, itemId: groceries.id, account: bank, description: 'DMart' })).status).toBe(201);
     await add({ date: '2026-10-17', amount: 1250.5, categoryId: living.id, itemId: groceries.id, account: { kind: 'credit_card', name: 'HDFC Regalia' } });
@@ -116,7 +116,7 @@ describe('budget API', () => {
 
     // edit and delete
     const dmart = b.transactions.find((t: { description: string | null }) => t.description === 'DMart');
-    const edited = await request(app).put(`/api/budget/transactions/${dmart.id}`).send({ ...dmart, amount: 1500 });
+    const edited = await request(app).put(`/api/budget/transactions/${dmart.id}`).send({ account: { kind: 'cash', name: 'Cash' }, ...dmart, amount: 1500 });
     expect(edited.body).toMatchObject({ amount: 1500, description: 'DMart' });
     expect((await request(app).delete(`/api/budget/transactions/${dmart.id}`)).status).toBe(204);
     expect((await request(app).get('/api/budget?month=2026-10')).body.totals.actualExpense).toBe(1550.5);
@@ -128,14 +128,18 @@ describe('budget API', () => {
     const b = (await request(app).get('/api/budget')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const salary = lineNamed(b, 'Salary (in hand)');
-    const post = (body: object) => request(app).post('/api/budget/transactions').send({ date: '2026-10-03', amount: 10, categoryId: living.id, ...body });
+    const post = (body: object) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-03', amount: 10, categoryId: living.id, ...body });
     expect((await post({ amount: 0 })).status).toBe(400);
     expect((await post({ date: '2026-02-30' })).status).toBe(400);
+    // Every transaction needs the account the money moved through.
+    const noAccount = await post({ account: null });
+    expect(noAccount.status).toBe(400);
+    expect(noAccount.body.error.message).toBe('Pick the account this was paid from or received in');
     expect((await post({ categoryId: 999 })).status).toBe(404);
     const wrongLine = await post({ itemId: salary.id });
     expect(wrongLine.status).toBe(400);
     expect(wrongLine.body.error.message).toMatch(/not in this category/);
-    expect((await request(app).put('/api/budget/transactions/999').send({ date: '2026-10-03', amount: 10, categoryId: living.id })).status).toBe(404);
+    expect((await request(app).put('/api/budget/transactions/999').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-03', amount: 10, categoryId: living.id })).status).toBe(404);
   });
 
   it('re-import keeps transactions: removed lines fall back to their category', async () => {
@@ -144,7 +148,7 @@ describe('budget API', () => {
     const b = (await request(app).get('/api/budget?month=2026-10')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     for (const name of ['Groceries & household', 'Fuel / transport']) {
-      await request(app).post('/api/budget/transactions').send({ date: '2026-10-05', amount: 500, categoryId: living.id, itemId: lineNamed(b, name).id });
+      await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-05', amount: 500, categoryId: living.id, itemId: lineNamed(b, name).id });
     }
 
     const again = await importFile(app, await sampleWorkbook({ dropFuel: true }));
@@ -160,7 +164,7 @@ describe('budget API', () => {
     await importFile(app, await sampleWorkbook());
     const mine = (await request(app).post('/api/budget/categories').send({ name: 'Stock photography', kind: 'income' })).body;
     const line = (await request(app).post('/api/budget/items').send({ categoryId: mine.id, name: 'Stock photography', planned: 0 })).body;
-    await request(app).post('/api/budget/transactions').send({ date: '2026-10-09', amount: 2100, categoryId: mine.id, itemId: line.id });
+    await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-09', amount: 2100, categoryId: mine.id, itemId: line.id });
 
     expect((await importFile(app, await sampleWorkbook())).body).toMatchObject({ categories: 4, removed: 0 });
     const b = (await request(app).get('/api/budget?month=2026-10')).body;
@@ -175,7 +179,7 @@ describe('budget API', () => {
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ name: 'Pets', kind: 'expense', position: 4 });
     await request(app).post('/api/budget/items').send({ categoryId: created.body.id, name: 'Food', planned: 1500 });
-    await request(app).post('/api/budget/transactions').send({ date: '2026-10-04', amount: 700, categoryId: created.body.id });
+    await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-04', amount: 700, categoryId: created.body.id });
 
     let b = (await request(app).get('/api/budget?month=2026-10')).body;
     expect(b.categories.at(-1)).toMatchObject({ name: 'Pets', planned: 1500, actual: 700 });
@@ -199,7 +203,7 @@ describe('budget API', () => {
     const b = (await request(app).get('/api/budget')).body;
     const salary = lineNamed(b, 'Salary (in hand)');
     const add = (date: string, amount: number) =>
-      request(app).post('/api/budget/transactions').send({ date, amount, categoryId: b.categories[0].id, itemId: salary.id });
+      request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date, amount, categoryId: b.categories[0].id, itemId: salary.id });
     await add('2026-09-01', 100000);
     await add('2026-10-01', 102000);
     await add('2026-10-15', 500);
@@ -214,7 +218,7 @@ describe('budget API', () => {
     await importFile(app, await sampleWorkbook());
     const b = (await request(app).get('/api/budget')).body;
     const living = catNamed(b, 'Daily Living (variable)');
-    const post = (body: object) => request(app).post('/api/budget/transactions').send({ date: '2026-10-09', categoryId: living.id, ...body });
+    const post = (body: object) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-09', categoryId: living.id, ...body });
 
     const usd = await post({ currency: 'USD', foreignAmount: 5.16, fxRate: 94.14, amount: 1 });
     expect(usd.status).toBe(201);
@@ -225,7 +229,7 @@ describe('budget API', () => {
     expect((await post({ currency: 'USD', fxRate: 94 })).status).toBe(400);
     expect((await request(app).get('/api/budget?month=2026-10')).body.totals.actualExpense).toBe(685.76);
 
-    const edited = await request(app).put(`/api/budget/transactions/${usd.body.id}`).send({ ...usd.body, foreignAmount: 10 });
+    const edited = await request(app).put(`/api/budget/transactions/${usd.body.id}`).send({ account: { kind: 'cash', name: 'Cash' }, ...usd.body, foreignAmount: 10 });
     expect(edited.body).toMatchObject({ amount: 941.4, foreignAmount: 10 });
   });
 
@@ -339,7 +343,7 @@ describe('balances that follow your transactions', () => {
     let b = (await request(app).get('/api/budget?month=2026-11')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const salary = { id: lineNamed(b, 'Salary (in hand)').categoryId };
-    const add = (body: object) => request(app).post('/api/budget/transactions').send(body);
+    const add = (body: object) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, ...body });
     const bank = (await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank', balance: 348 })).body;
     const card = (await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Atlas', balance: 8865.9 })).body;
 
@@ -405,7 +409,7 @@ describe('cash flow', () => {
       const b = (await request(app).get('/api/budget?month=2026-11')).body;
       const living = catNamed(b, 'Daily Living (variable)');
       const salary = { id: lineNamed(b, 'Salary (in hand)').categoryId };
-      const add = (date: string, amount: number, categoryId: number) => request(app).post('/api/budget/transactions').send({ date, amount, categoryId });
+      const add = (date: string, amount: number, categoryId: number) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date, amount, categoryId });
       await add('2026-10-01', 100000, salary.id);
       await add('2026-10-05', 30000, living.id);
       await add('2026-11-01', 100000, salary.id);

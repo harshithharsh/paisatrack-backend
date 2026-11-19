@@ -39,7 +39,7 @@ describe('login', () => {
     const blocked = await request(app).get('/api/goals');
     expect(blocked.status).toBe(401);
     expect(blocked.body.error.code).toBe('unauthenticated');
-    expect((await request(app).post('/api/budget/transactions').send({})).status).toBe(401);
+    expect((await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, })).status).toBe(401);
     expect((await request(app).get('/api/health')).status).toBe(200);
     expect((await request(app).get('/api/goals').set('Cookie', cookie)).status).toBe(200);
     expect((await request(app).get('/api/auth/me').set('Cookie', cookie)).body.authenticated).toBe(true);

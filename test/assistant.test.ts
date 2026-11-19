@@ -88,7 +88,7 @@ describe('assistant chat', () => {
         content: [
           text('Recording both.'),
           tool('t2', 'add_transaction', { date: '2026-11-14', amount: 320, category_id: food.id, line_id: eatingOut.id, account: { kind: 'bank', name: 'Union Bank Of India' }, description: 'Tealeaf' }),
-          tool('t3', 'add_transaction', { date: '2026-11-14', amount: 354, category_id: food.id, line_id: 9999, account: null, description: 'Food' }),
+          tool('t3', 'add_transaction', { date: '2026-11-14', amount: 354, category_id: food.id, line_id: 9999, account: { kind: 'bank', name: 'Union Bank Of India' }, description: 'Food' }),
         ],
       },
       { stop: 'tool_use', content: [tool('t4', 'add_transaction', { date: '2026-11-14', amount: 354, category_id: food.id, line_id: eatingOut.id, account: { kind: 'bank', name: 'Union Bank Of India' }, description: 'Food' })] },
@@ -131,7 +131,7 @@ describe('assistant chat', () => {
   it('edits and deletes with undo that puts things back, and sets balances', async () => {
     const holder: { create?: CreateMessage } = {};
     const { app, food, eatingOut, union } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
-    const t = (await request(app).post('/api/budget/transactions').send({ date: '2026-11-13', amount: 200, categoryId: food.id, itemId: eatingOut.id, account: null, description: 'Food' })).body;
+    const t = (await request(app).post('/api/budget/transactions').send({ date: '2026-11-13', amount: 200, categoryId: food.id, itemId: eatingOut.id, account: { kind: 'cash', name: 'Cash' }, description: 'Food' })).body;
     await request(app).put('/api/settings/assistant').send({ model: 'claude-haiku-5-5' });
     const fake = scripted([
       {
@@ -150,14 +150,14 @@ describe('assistant chat', () => {
     // Haiku has no server-side fallback, but still drops thinking it can't verify instead of failing.
     expect(fake.calls[0].betas).toEqual(['thinking-binding-controls-2026-08-01']);
     expect(res.body.changes.map((c: { summary: string }) => c.summary)).toEqual([
-      'Changed to ₹250 · Daily Living → Eating out · 2026-11-13',
+      'Changed to ₹250 · Daily Living → Eating out · Cash · 2026-11-13',
       'Union Bank Of India balance set to ₹3,000',
     ]);
     const [edit, bal] = res.body.changes;
     await request(app).put(`/api${edit.undo.path}`).send(edit.undo.body);
     await request(app).put(`/api${bal.undo.path}`).send(bal.undo.body);
     const b = (await request(app).get('/api/budget?month=2026-11')).body;
-    expect(b.transactions[0]).toMatchObject({ id: t.id, amount: 200, account: null, description: 'Food' });
+    expect(b.transactions[0]).toMatchObject({ id: t.id, amount: 200, account: { kind: 'cash', name: 'Cash' }, description: 'Food' });
     expect(b.accounts[0].balance).toBe(2877);
 
     holder.create = scripted([

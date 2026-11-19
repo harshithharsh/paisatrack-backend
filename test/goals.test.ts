@@ -271,9 +271,9 @@ describe('goals for money to receive', () => {
     const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), new MemoryRepository(), new MockSource(), { today: () => '2026-11-15' });
     const cat = (await request(app).post('/api/budget/categories').send({ name: 'Repayments', kind: 'income' })).body;
     const line = (await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Anju', planned: 5000 })).body;
-    await request(app).post('/api/budget/transactions').send({ date: '2026-11-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: null, description: 'Anju' });
+    await request(app).post('/api/budget/transactions').send({ date: '2026-11-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: { kind: 'cash', name: 'Cash' }, description: 'Anju' });
     // Earlier months don't count: the goal starts this month.
-    await request(app).post('/api/budget/transactions').send({ date: '2026-10-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: null, description: 'Anju' });
+    await request(app).post('/api/budget/transactions').send({ date: '2026-10-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: { kind: 'cash', name: 'Cash' }, description: 'Anju' });
 
     const noLine = await request(app).post('/api/goals').send({ name: 'Anju', kind: 'receive', targetAmount: 50000, targetDate: '2027-08-31' });
     expect(noLine.status).toBe(400);

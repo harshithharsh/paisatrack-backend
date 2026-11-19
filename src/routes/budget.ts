@@ -35,6 +35,8 @@ export const txnSchema = z.object({
   account: z.object({ kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', 'other']), name: z.string().trim().min(1).max(120) }).nullable().default(null),
   description: z.string().trim().max(200).nullable().default(null).transform((v) => (v ? v : null)),
 }).superRefine((t, ctx) => {
+  // Every transaction says which account the money moved through (bank, card, cash or wallet).
+  if (t.account === null) ctx.addIssue({ code: 'custom', message: 'Pick the account this was paid from or received in', path: ['account'] });
   if (t.currency === 'INR' && t.amount === undefined) ctx.addIssue({ code: 'custom', message: 'Amount must be more than zero', path: ['amount'] });
   if (t.currency !== 'INR' && t.foreignAmount === null) ctx.addIssue({ code: 'custom', message: 'Enter the amount in dollars', path: ['foreignAmount'] });
   if (t.currency !== 'INR' && t.fxRate === null) ctx.addIssue({ code: 'custom', message: 'Enter the exchange rate', path: ['fxRate'] });

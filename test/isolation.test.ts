@@ -71,7 +71,7 @@ async function fill(u: Agent, tag: string) {
   const category = ok(await u.post('/budget/categories', { name: 'Daily Living', kind: 'expense' }));
   const item = ok(await u.post('/budget/items', { categoryId: category.id, name: `${tag} groceries`, planned: 5000 }));
   const account = ok(await u.post('/budget/accounts', { kind: 'bank', name: 'Savings', balance: 1000 }));
-  const txn = ok(await u.post('/budget/transactions', {
+  const txn = ok(await u.post('/budget/transactions', { account: { kind: 'cash', name: 'Cash' }, 
     date: `${MONTH}-10`, amount: 320, categoryId: category.id, itemId: item.id, account: { kind: 'bank', name: 'Savings' }, description: `${tag} lunch`,
   }));
   const investment = ok(await u.post('/investments/manual', { name: `${tag} gold`, assetType: 'Gold', quantity: 10, investedAmount: 50000, currentValue: 60000 }));
@@ -160,11 +160,11 @@ describe.each(backends)('two users, $name', ({ make }) => {
 
     for (const [me, mine, victim, theirs] of [[b, data.b, a, data.a], [a, data.a, b, data.b]] as const) {
       const before = await everything(victim);
-      const txnBody = { date: `${MONTH}-11`, amount: 1, categoryId: theirs.category.id, itemId: null, account: null, description: 'HIJACK' };
+      const txnBody = { date: `${MONTH}-11`, amount: 1, categoryId: theirs.category.id, itemId: null, account: { kind: 'cash', name: 'Cash' }, description: 'HIJACK' };
       const goalBody = { name: 'HIJACK', kind: 'save', targetAmount: 1, targetDate: '2031-01-01', assetTypes: ['Gold'] };
       const attempts: [string, Promise<request.Response>][] = [
         // Budget
-        ['edit transaction', me.put(`/budget/transactions/${theirs.txn.id}`, { ...txnBody, categoryId: mine.category.id })],
+        ['edit transaction', me.put(`/budget/transactions/${theirs.txn.id}`, { account: { kind: 'cash', name: 'Cash' }, ...txnBody, categoryId: mine.category.id })],
         ['delete transaction', me.del(`/budget/transactions/${theirs.txn.id}`)],
         ['add transaction to their category', me.post('/budget/transactions', txnBody)],
         ['edit category', me.put(`/budget/categories/${theirs.category.id}`, { name: 'HIJACK', kind: 'income' })],
@@ -196,7 +196,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
         expect(res.status, `${what}: ${JSON.stringify(res.body)}`).toBe(404);
       }
       // A transaction in my own category cannot be filed under their line either.
-      const crossLine = await me.post('/budget/transactions', { ...txnBody, categoryId: mine.category.id, itemId: theirs.item.id });
+      const crossLine = await me.post('/budget/transactions', { account: { kind: 'cash', name: 'Cash' }, ...txnBody, categoryId: mine.category.id, itemId: theirs.item.id });
       expect(crossLine.status).toBe(400);
       // A goal of mine that names their Budget line or their debt gets nothing from them.
       const linked = await me.post('/goals', {
@@ -232,8 +232,8 @@ describe.each(backends)('two users, $name', ({ make }) => {
       tool('t2', 'delete_transaction', { id: owner.txn.id }),
       tool('t3', 'set_account_balance', { account_id: owner.account.id, balance: 0 }),
       tool('t4', 'add_budget_line', { category_id: owner.category.id, name: 'HIJACK', planned: 1 }),
-      tool('t5', 'add_transaction', { date: `${MONTH}-12`, amount: 5, category_id: owner.category.id }),
-      tool('t6', 'add_transaction', { date: `${MONTH}-12`, amount: 5, category_id: guest.category.id, line_id: owner.item.id }),
+      tool('t5', 'add_transaction', { account: { kind: 'cash', name: 'Cash' }, date: `${MONTH}-12`, amount: 5, category_id: owner.category.id }),
+      tool('t6', 'add_transaction', { account: { kind: 'cash', name: 'Cash' }, date: `${MONTH}-12`, amount: 5, category_id: guest.category.id, line_id: owner.item.id }),
       tool('t7', 'update_transaction', { id: guest.txn.id, category_id: owner.category.id }),
     ]);
     expect(write.results).toHaveLength(7);
@@ -251,7 +251,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
     expect((await a.put('/settings/assistant', { apiKey: KEY })).status).toBe(200);
 
     // The owner's assistant adds, changes and deletes; each change carries the call that undoes it.
-    const added = await chat(a, [tool('t1', 'add_transaction', { date: `${MONTH}-12`, amount: 75, category_id: owner.category.id, description: 'OWNERDATA tea' })]);
+    const added = await chat(a, [tool('t1', 'add_transaction', { account: { kind: 'cash', name: 'Cash' }, date: `${MONTH}-12`, amount: 75, category_id: owner.category.id, description: 'OWNERDATA tea' })]);
     const changed = await chat(a, [
       tool('t1', 'update_transaction', { id: owner.txn.id, amount: 999 }),
       tool('t2', 'set_account_balance', { account_id: owner.account.id, balance: 4321 }),
