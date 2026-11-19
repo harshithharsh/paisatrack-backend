@@ -2,6 +2,7 @@ import { computeAllocation, computeSummary } from '../domain/calculations.js';
 import { manualToHolding } from '../domain/manual.js';
 import type { AllocationSlice, DataSource, Holding, PortfolioSummary } from '../domain/types.js';
 import type { Snapshot, UserRepository } from '../repositories/types.js';
+import { currentAccountBalances, SAVINGS_ASSET_TYPE } from '../routes/budget.js';
 
 export interface PortfolioView {
   snapshot: Snapshot | null;
@@ -91,12 +92,21 @@ export async function portfolioView(repo: UserRepository, dataSource: DataSource
     const total = Math.round(manualDebts.reduce((a, d) => a + d.amount, 0) * 100) / 100;
     summary.manualLiabilities = { count: manualDebts.length, total };
   }
-  if (summary.totalCurrentValue !== null) {
+  // Money in bank, cash and wallets (Budget page balances). Skip a bank whose INDmoney savings account is already a holding.
+  const inIndmoney = new Set(synced.filter((h) => h.assetType === SAVINGS_ASSET_TYPE || h.assetType === names[SAVINGS_ASSET_TYPE]).map((h) => `indmoney:bank:${h.assetName}`));
+  const counted = (await currentAccountBalances(repo, snapshot))
+    .filter((a) => a.kind !== 'credit_card' && a.balanceInr !== null)
+    .filter((a) => !(a.referenceKey && inIndmoney.has(a.referenceKey)));
+  if (counted.length) {
+    summary.accounts = { count: counted.length, total: Math.round(counted.reduce((t, a) => t + (a.balanceInr ?? 0), 0) * 100) / 100 };
+  }
+  if (summary.totalCurrentValue !== null || summary.accounts) {
     const owed = Math.round(((summary.liabilities?.value ?? 0) + (summary.manualLiabilities?.total ?? 0)) * 100) / 100;
+    const assets = Math.round(((summary.totalCurrentValue ?? 0) + (summary.accounts?.total ?? 0)) * 100) / 100;
     summary.netWorth = {
-      value: Math.round((summary.totalCurrentValue - owed) * 100) / 100,
+      value: Math.round((assets - owed) * 100) / 100,
       source: 'paisatrack',
-      assets: summary.totalCurrentValue,
+      assets,
       liabilities: owed,
     };
   }

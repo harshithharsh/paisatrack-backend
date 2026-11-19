@@ -284,6 +284,16 @@ describe.each(backends)('two users, $name', ({ make }) => {
     expect((await a.post(redo.path, redo.body)).status).toBe(201);
   });
 
+  it('a bank balance alone gives the guest a net worth, apart from the owner’s', async () => {
+    const { b } = await world();
+    expect((await b.get('/dashboard/summary')).body.available).toBe(false);
+    expect((await b.post('/budget/accounts', { kind: 'bank', name: 'ICICI Bank', balance: 50000 })).status).toBe(201);
+    const res = await b.get('/dashboard/summary');
+    expect(res.body.available).toBe(true);
+    expect(res.body.summary.accounts).toEqual({ count: 1, total: 50000 });
+    expect(res.body.summary.netWorth.value).toBe(50000);
+  });
+
   it('settings, notes, saved keys and hidden holdings are each person’s own', async () => {
     const { a, b } = await world({ ANTHROPIC_API_KEY: KEY });
     // One key for every account: the guest uses the owner's, but sees none of it.

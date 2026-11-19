@@ -67,6 +67,11 @@ export interface PortfolioSummary {
   dayChangeCoverage?: number;
   /** Hand-entered debts; added to the liabilities figure, not to INDmoney's reported net worth. */
   manualLiabilities?: { count: number; total: number };
+  /**
+   * Bank, cash and wallet balances from the Budget page, added to net worth's assets. A bank INDmoney already reports
+   * (linked to its savings account) is left out here, since INDmoney's figure is already among the holdings.
+   */
+  accounts?: { count: number; total: number };
   /** Hand-entered investments included in the totals above (not in INDmoney's net worth). */
   manual?: { count: number; currentValue: number };
   liabilities: { value: number; source: 'reported_by_indmoney' } | null;

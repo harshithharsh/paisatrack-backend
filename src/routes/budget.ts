@@ -192,6 +192,22 @@ export async function checkTransaction(repo: UserRepository, body: unknown):
 /** `view` reads one user's month through the repository it is given. */
 export type BudgetRouter = Router & { view: (repo: UserRepository, m: string) => Promise<Record<string, unknown>> };
 
+/**
+ * Today's balances of the accounts on the Budget page (the figure typed plus what was recorded since), for net worth.
+ * Reads only; never creates the starting accounts. Dollar accounts have no ₹ figure without `usdInr`.
+ */
+export async function currentAccountBalances(repo: UserRepository, snapshot: Snapshot | null, usdInr: number | null = null): Promise<(BudgetAccount & { referenceKey: string | null })[]> {
+  const [stored, { categories }, manualDebts] = await Promise.all([repo.listBudgetAccounts(), repo.getBudgetPlan(), repo.listManualLiabilities()]);
+  if (!stored.some((a) => a.balance !== null)) return [];
+  const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
+  const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
+  const kindOf = new Map(categories.map((c) => [c.id, c.kind] as [number, 'income' | 'expense']));
+  const keyOf = new Map(stored.map((a) => [a.id, a.referenceKey ?? null]));
+  return accountsFor(stored, snapshot, manualDebts, [], kindOf, usdInr, recent)
+    .filter((a) => a.id !== null)
+    .map((a) => ({ ...a, referenceKey: keyOf.get(a.id!) ?? null }));
+}
+
 /** Monthly budget: the plan, transactions against it, and the bank accounts and cards they moved through. */
 export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
   dataSource: DataSource;

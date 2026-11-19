@@ -51,7 +51,8 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   // Summary, holdings and allocation merge the latest INDmoney sync with manual investments.
   r.get('/dashboard/summary', wrap(async (_req, res, repo) => {
     const view = await portfolioView(repo, source.dataSource);
-    if (!view.available) return res.json({ available: false, reason: noData(repo), dataSource: source.dataSource });
+    // Bank and cash balances alone are enough for a net worth, even before any investment is added.
+    if (!view.available && !view.summary.accounts) return res.json({ available: false, reason: noData(repo), dataSource: source.dataSource });
     const run = await repo.lastSuccessfulSync(source.dataSource);
     res.json({
       available: true,
