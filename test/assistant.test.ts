@@ -108,7 +108,7 @@ describe('assistant chat', () => {
 
     // What Claude was sent: the model, fallbacks, effort, today's date and the notes, and the budget it asked for.
     const first = fake.calls[0];
-    expect(first).toMatchObject({ model: 'claude-opus-5-5', fallbacks: 'default', betas: ['server-side-fallback-2026-07-01'], output_config: { effort: 'medium' } });
+    expect(first).toMatchObject({ model: 'claude-opus-5-5', fallbacks: 'default', betas: ['thinking-binding-controls-2026-08-01', 'server-side-fallback-2026-07-01'], thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } }, output_config: { effort: 'medium' } });
     expect(JSON.stringify(first.system)).toContain('Tealeaf is a cafe');
     const budgetResult = JSON.parse((fake.calls[1].messages[2].content as { content: string }[])[0].content);
     expect(budgetResult.accounts).toEqual([expect.objectContaining({ id: union.id, name: 'Union Bank Of India', balance: 2877 })]);
@@ -147,6 +147,8 @@ describe('assistant chat', () => {
     const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'that 200 food was 250 lunch; union has 3000' }] });
     expect(fake.calls[0].model).toBe('claude-haiku-5-5');
     expect(fake.calls[0]).not.toHaveProperty('fallbacks');
+    // Haiku has no server-side fallback, but still drops thinking it can't verify instead of failing.
+    expect(fake.calls[0].betas).toEqual(['thinking-binding-controls-2026-08-01']);
     expect(res.body.changes.map((c: { summary: string }) => c.summary)).toEqual([
       'Changed to ₹250 · Daily Living → Eating out · 2026-11-13',
       'Union Bank Of India balance set to ₹3,000',
