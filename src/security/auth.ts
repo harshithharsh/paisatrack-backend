@@ -109,6 +109,11 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     setCookie(res, token, SESSION_DAYS * 86_400);
   };
   const fail = (res: Response, status: number, code: string, message: string) => res.status(status).json({ error: { code, message } });
+  /** Keeps when a new account agreed to the privacy policy (India's DPDP Act asks that consent can be shown). */
+  const recordConsent = async (req: Request, userId: number) => {
+    if (req.body?.consent !== true) return;
+    await repo.forUser(userId).setSetting('consent:privacy', JSON.stringify({ policy: '2026-11-19', at: new Date(now()).toISOString() }));
+  };
   const hashPassword = async (password: string) => {
     const salt = randomBytes(16);
     return { passwordSalt: salt.toString('base64'), passwordHash: (await scrypt(password, salt, 64)).toString('base64') };
@@ -142,6 +147,7 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     const parsed = z.object({ name, password, email: email.optional() }).safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Invalid input');
     const user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email ?? null, ...(await hashPassword(parsed.data.password)) });
+    await recordConsent(req, user.id);
     anyUsers = true;
     await startSession(res, user);
     logger.info('owner account created');
@@ -166,6 +172,7 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     let user: User;
     try {
       user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email, ...(await hashPassword(parsed.data.password)) });
+      await recordConsent(req, user.id);
     } catch (err) {
       if (isDuplicate(err)) return fail(res, 409, 'email_taken', 'An account with this email already exists. Log in instead.');
       throw err;
@@ -260,6 +267,7 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
       try {
         // Google-only accounts get a random password nobody knows; they sign in with Google.
         const created = await repo.createUser({ name: displayName, email: emailOk.data, ...(await hashPassword(randomBytes(32).toString('base64url'))) });
+        await recordConsent(req, created.id);
         user = await repo.setUserGoogleSub(created.id, identity.sub);
       } catch (err) {
         if (isDuplicate(err)) return fail(res, 409, 'email_taken', 'An account with this email already exists. Log in instead.');
@@ -272,6 +280,22 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     locks.clear(from);
     await startSession(res, user);
     res.json(await view(user));
+  }));
+
+  /**
+   * Delete my account (Apple requires this in the app; India's DPDP Act gives the right to erasure). The person types
+   * DELETE to confirm, which works for Google accounts too (they have no password). Everything they own goes with it.
+   * The owner's account holds the INDmoney link and cannot be deleted from the app.
+   */
+  r.post('/delete-account', wrap(async (req, res) => {
+    const user = await userOf(req);
+    if (!user) return fail(res, 401, 'unauthenticated', 'Log in to continue.');
+    if (req.body?.confirm !== 'DELETE') return fail(res, 400, 'confirm', 'Type DELETE to confirm.');
+    if (user.id === OWNER_ID) return fail(res, 409, 'owner', 'The owner account can’t be deleted from the app.');
+    await repo.deleteUser(user.id);
+    logger.info('account deleted');
+    setCookie(res, '', 0);
+    res.json(await view(null));
   }));
 
   r.post('/logout', wrap(async (req, res) => {

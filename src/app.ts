@@ -7,6 +7,8 @@ import type { PortfolioSource } from './mcp/types.js';
 import { OWNER_ID, type Repository } from './repositories/types.js';
 import { apiRouter, errorHandler } from './routes/api.js';
 import { goalsRouter } from './routes/goals.js';
+import { accountRouter } from './routes/account.js';
+import { legalRouter } from './routes/legal.js';
 import { UpstoxClient } from './upstox/client.js';
 import { manualInvestmentsRouter } from './routes/manualInvestments.js';
 import { manualLiabilitiesRouter } from './routes/manualLiabilities.js';
@@ -54,6 +56,15 @@ export function createApp(
   });
   const app = express();
   app.disable('x-powered-by');
+  // Basic hardening headers on every response (no sniffing, no framing, no referrer leaks; HTTPS-only once hosted).
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (config.FRONTEND_URL?.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    next();
+  });
   // Only requests addressed to this computer (blocks DNS-rebinding from other web pages).
   app.use(hostCheck([config.FRONTEND_URL, config.BACKEND_URL]));
   app.use(cors({ origin: config.FRONTEND_URL }));
@@ -68,6 +79,8 @@ export function createApp(
   const googleVerifier = options.googleVerifier ?? (googleClientIds.length ? createGoogleVerifier(googleClientIds) : undefined);
   const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier });
   app.use('/api/auth', auth.router);
+  // Public pages (no sign-in): the privacy policy and support page, linked from the app and the store listing.
+  app.use('/api/legal', legalRouter(options.env));
   app.use('/api', auth.guard);
   // INDmoney access is read-only: there are no trade, order or transfer routes.
   // The only writes are to this app's own tables (goals, manual investments, manual liabilities, budget, settings).
@@ -90,6 +103,7 @@ export function createApp(
   app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box, repo.forUser(OWNER_ID)));
   app.use('/api/assistant', assistantRouter({ budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box, owner: repo.forUser(OWNER_ID), goals: goals.writer, prices }));
   app.use('/api/goals', goals);
+  app.use('/api/account', accountRouter());
   app.use('/api', apiRouter({ config, db: repo, source, sync, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);

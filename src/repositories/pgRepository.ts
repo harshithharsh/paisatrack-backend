@@ -9,6 +9,7 @@ import type {
   AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
 } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
+import { OWNER_ID } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : v ? String(v) : null);
@@ -265,6 +266,27 @@ export class PgRepository implements Repository {
 
   async deleteSession(tokenHash: string) {
     await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+  }
+
+  async deleteUser(id: number) {
+    if (id === OWNER_ID) throw new Error('The owner account cannot be deleted');
+    // Children before parents; all in one transaction so an account is never left half-deleted.
+    const tables = ['reward_entries', 'reward_programs', 'budget_transactions', 'budget_items', 'budget_categories', 'budget_accounts',
+      'goals', 'holdings', 'raw_payloads', 'portfolio_snapshots', 'sync_runs', 'upstox_snapshots', 'manual_investments',
+      'manual_liabilities', 'user_settings', 'sessions'];
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const t of tables) await client.query(`DELETE FROM ${t} WHERE user_id = $1`, [id]);
+      const { rowCount } = await client.query('DELETE FROM users WHERE id = $1', [id]);
+      await client.query('COMMIT');
+      return (rowCount ?? 0) > 0;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
 

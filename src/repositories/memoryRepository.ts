@@ -6,6 +6,7 @@ import type { BudgetAccountInput, StoredBudgetAccount } from '../domain/budget.j
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
 import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
+import { OWNER_ID } from './types.js';
 
 /** Id counters shared by every user's store, so ids are unique across users as they are in PostgreSQL. */
 class Ids {
@@ -89,6 +90,15 @@ export class MemoryRepository implements Repository {
   }
   async deleteSession(tokenHash: string) {
     this.sessions = this.sessions.filter((s) => s.tokenHash !== tokenHash);
+  }
+
+  async deleteUser(id: number) {
+    if (id === OWNER_ID) throw new Error('The owner account cannot be deleted');
+    const before = this.users.length;
+    this.users = this.users.filter((u) => u.id !== id);
+    this.sessions = this.sessions.filter((s) => s.userId !== id);
+    this.stores.delete(id);
+    return this.users.length < before;
   }
 }
 

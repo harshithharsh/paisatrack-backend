@@ -1,3 +1,4 @@
+import { reportError } from '../monitoring.js';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { missingLiveConfig, type Config } from '../config.js';
 import { logger } from '../logger.js';
@@ -340,6 +341,9 @@ export function safeMessage(err: unknown): string {
 
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   const status = err instanceof AuthorizationRequiredError ? 401 : err instanceof NotConfiguredError ? 400 : 500;
-  if (status === 500) logger.error('Unhandled error', { error: safeMessage(err) });
+  if (status === 500) {
+    reportError(err);
+    logger.error('Unhandled error', { error: safeMessage(err) });
+  }
   res.status(status).json({ error: { code: errorCode(err), message: status === 500 ? 'Internal server error' : safeMessage(err) } });
 }

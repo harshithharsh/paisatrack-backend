@@ -71,7 +71,7 @@ async function fill(u: Agent, tag: string) {
   const category = ok(await u.post('/budget/categories', { name: 'Daily Living', kind: 'expense' }));
   const item = ok(await u.post('/budget/items', { categoryId: category.id, name: `${tag} groceries`, planned: 5000 }));
   const account = ok(await u.post('/budget/accounts', { kind: 'bank', name: 'Savings', balance: 1000 }));
-  const txn = ok(await u.post('/budget/transactions', { account: { kind: 'cash', name: 'Cash' }, 
+  const txn = ok(await u.post('/budget/transactions', {
     date: `${MONTH}-10`, amount: 320, categoryId: category.id, itemId: item.id, account: { kind: 'bank', name: 'Savings' }, description: `${tag} lunch`,
   }));
   const investment = ok(await u.post('/investments/manual', { name: `${tag} gold`, assetType: 'Gold', quantity: 10, investedAmount: 50000, currentValue: 60000 }));
@@ -111,7 +111,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
       env, assistantClient: () => create,
     });
     const setup = await request(app).post('/api/auth/setup').send({ name: 'Owner', email: 'owner@example.com', password: PASS_A });
-    const signup = await request(app).post('/api/auth/signup').send({ name: 'Guest', email: 'guest@example.com', password: PASS_B, inviteCode: INVITE });
+    const signup = await request(app).post('/api/auth/signup').send({ name: 'Guest', email: 'guest@example.com', password: PASS_B, inviteCode: INVITE, consent: true });
     expect([setup.status, signup.status]).toEqual([201, 201]);
     const a = agent(app, cookieFrom(setup));
     const b = agent(app, cookieFrom(signup));
@@ -164,7 +164,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
       const goalBody = { name: 'HIJACK', kind: 'save', targetAmount: 1, targetDate: '2031-01-01', assetTypes: ['Gold'] };
       const attempts: [string, Promise<request.Response>][] = [
         // Budget
-        ['edit transaction', me.put(`/budget/transactions/${theirs.txn.id}`, { account: { kind: 'cash', name: 'Cash' }, ...txnBody, categoryId: mine.category.id })],
+        ['edit transaction', me.put(`/budget/transactions/${theirs.txn.id}`, { ...txnBody, categoryId: mine.category.id })],
         ['delete transaction', me.del(`/budget/transactions/${theirs.txn.id}`)],
         ['add transaction to their category', me.post('/budget/transactions', txnBody)],
         ['edit category', me.put(`/budget/categories/${theirs.category.id}`, { name: 'HIJACK', kind: 'income' })],
@@ -196,7 +196,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
         expect(res.status, `${what}: ${JSON.stringify(res.body)}`).toBe(404);
       }
       // A transaction in my own category cannot be filed under their line either.
-      const crossLine = await me.post('/budget/transactions', { account: { kind: 'cash', name: 'Cash' }, ...txnBody, categoryId: mine.category.id, itemId: theirs.item.id });
+      const crossLine = await me.post('/budget/transactions', { ...txnBody, categoryId: mine.category.id, itemId: theirs.item.id });
       expect(crossLine.status).toBe(400);
       // A goal of mine that names their Budget line or their debt gets nothing from them.
       const linked = await me.post('/goals', {
@@ -282,6 +282,40 @@ describe.each(backends)('two users, $name', ({ make }) => {
 
     // For the owner it works.
     expect((await a.post(redo.path, redo.body)).status).toBe(201);
+  });
+
+  it('the privacy policy and support page are public, and consent given at sign-up is kept and exported', async () => {
+    const { b, app } = await world();
+    for (const path of ['/api/legal/privacy', '/api/legal/support']) {
+      const page = await request(app).get(path);
+      expect(page.status).toBe(200);
+      expect(page.text).toContain('PaisaTrack');
+    }
+    expect((await request(app).get('/api/legal/privacy')).text).toMatch(/not a SEBI-registered investment adviser/);
+    expect(JSON.parse((await b.get('/account/export')).body.settings['consent:privacy']).policy).toBe('2026-11-19');
+  });
+
+  it('download my data holds only my records, and deleting my account removes it but never the owner’s', async () => {
+    const { a, b } = await world({ ANTHROPIC_API_KEY: KEY });
+    expect((await a.post('/budget/accounts', { kind: 'bank', name: 'OWNERBANK', balance: 1 })).status).toBe(201);
+    expect((await b.post('/budget/accounts', { kind: 'bank', name: 'GUESTBANK', balance: 2 })).status).toBe(201);
+    await b.put('/settings/assistant', { notes: 'GUESTNOTE', apiKey: `${KEY}zzzz` });
+
+    const exported = await b.get('/account/export');
+    expect(exported.status).toBe(200);
+    const text = JSON.stringify(exported.body);
+    expect(text).toContain('GUESTBANK');
+    expect(text).toContain('GUESTNOTE');
+    expect(text).not.toContain('OWNERBANK');
+    expect(text).not.toContain('zzzz'); // never the API key
+
+    expect((await b.post('/auth/delete-account', {})).status).toBe(400);
+    expect((await a.post('/auth/delete-account', { confirm: 'DELETE' })).status).toBe(409);
+    const gone = await b.post('/auth/delete-account', { confirm: 'DELETE' });
+    expect(gone.status).toBe(200);
+    expect(gone.body.authenticated).toBe(false);
+    expect((await b.get('/budget/accounts')).status).toBe(401);
+    expect(JSON.stringify((await a.get('/account/export')).body)).toContain('OWNERBANK');
   });
 
   it('a bank balance alone gives the guest a net worth, apart from the owner’s', async () => {

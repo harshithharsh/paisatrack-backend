@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { startMonitoring } from './monitoring.js';
 import { loadConfig, missingLiveConfig } from './config.js';
 import { createPool, migrate } from './db/pool.js';
 import { logger, setLogLevel } from './logger.js';
@@ -9,6 +10,7 @@ import { startPriceRefresher } from './services/livePrices.js';
 
 const config = loadConfig();
 setLogLevel(config.LOG_LEVEL);
+startMonitoring();
 
 const pool = createPool(config.DATABASE_URL);
 try {
