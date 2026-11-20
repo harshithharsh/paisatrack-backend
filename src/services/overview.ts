@@ -3,7 +3,7 @@ import { availableDebts, computeGoalProgress } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
-import { receiptsFor } from './goalReceipts.js';
+import { paymentsFor, receiptsFor } from './goalReceipts.js';
 import { portfolioView } from './portfolioView.js';
 
 /** The parts of the Budget month view the brief reads. */
@@ -27,7 +27,8 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
     repo.latestSnapshot(dataSource), repo.listManualLiabilities(), repo.listGoals(),
     budget.view(repo, monthOf(today)) as Promise<unknown> as Promise<MonthView>,
   ]);
-  const received = await Promise.all(goals.map(async (g) => (g.kind === 'receive' ? (await receiptsFor(repo, g, iso)).total : null)));
+  const received = await Promise.all(goals.map(async (g) => (
+    g.kind === 'receive' ? (await receiptsFor(repo, g, iso)).total : g.kind === 'payoff' ? paymentsFor(repo, g, iso) : null)));
   const debts = availableDebts(snap?.liabilities?.items ?? [], manualDebts);
   const financial = (h: { assetType: string }) => !/real estate|vehicle/i.test(h.assetType);
   const movers = view.holdings

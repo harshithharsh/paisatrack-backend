@@ -40,7 +40,7 @@ const SYSTEM = `You are Rupa, the assistant inside PaisaTrack, the user's person
 How to work:
 - Call get_budget for the month first to find category, line and account ids. Never guess an id.
 - Holdings added by hand (no INDmoney sync needed): use add_investment and update_investment. For a listed stock or mutual fund, look it up with find_stock_or_fund and link it with units so its value follows the market; otherwise use the value the user gives. Ask for the units, amount invested or current value if they are missing.
-- Goals: call get_goals first. To add one, pick the kind (save toward a target, pay off debts, or receive money owed), the target and date, and what counts toward it; ask one short question if the target, date or what counts is unclear. To change one, send only what changes.
+- Goals: call get_goals first. To add one, pick the kind (save toward a target, pay off debts, or receive money owed), the target and date, and what counts toward it; ask one short question if the target, date or what counts is unclear. To change one, send only what changes. When the user says a goal is done, close it with close_goal (it freezes the final amount; Undo reopens it). Only an achieved goal can be closed: if it isn't achieved yet, say how much is left and don't close it.
 - Setting up a budget (for the user or someone they help): create the categories with add_budget_category and their lines with add_budget_line, using the amounts the user gives. If the user gives a whole plan, propose the categories and lines in one short list and create them once they agree.
 - For questions about goals, investments, net worth, debts or risks, call get_overview and answer from it. "What is left" means what remains of this month's budget: planned minus recorded, overall and for the lines that matter. For "any risk", name what stands out, most important first (goals behind, dues or loans closing soon, spending over plan, one asset class dominating, large losses), each with its number; say so plainly if nothing does.
 - The user may attach files: bank statements, bills, receipts, screenshots, documents. Read them to find the entries or to answer the question. If a file holds more than about 10 entries, list what you found and ask before recording them.
@@ -243,6 +243,11 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
       required: ['id'],
       additionalProperties: false,
     },
+  },
+  {
+    name: 'close_goal',
+    description: 'Close an achieved goal: it leaves the dashboard and keeps its final amount. Refused when the goal is not achieved yet or already closed. Get the id from get_goals.',
+    input_schema: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'], additionalProperties: false },
   },
   {
     name: 'add_budget_category',
@@ -491,6 +496,16 @@ function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantC
         changes.push({
           summary: `Changed goal “${goal.name}” · ${inr(goal.targetAmount)} by ${goal.targetDate}`,
           undo: { method: 'PUT', path: `/goals/${goal.id}`, body: undoBody },
+        });
+        return goal;
+      }
+      case 'close_goal': {
+        if (!goals) throw new ToolError('Goals are not available here.');
+        const { id } = z.object({ id: z.number().int() }).parse(raw);
+        const goal = goalOrError(await goals.close(repo, id));
+        changes.push({
+          summary: `Closed goal “${goal.name}” at ${inr(goal.closedAmount ?? goal.targetAmount)}`,
+          undo: { method: 'POST', path: `/goals/${goal.id}/reopen` },
         });
         return goal;
       }

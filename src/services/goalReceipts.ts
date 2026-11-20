@@ -8,6 +8,22 @@ const nextMonth = (m: string) => {
 };
 
 /**
+ * For a 'payoff' goal: the payments recorded on its linked Budget lines from the day it started up to today.
+ * null when the goal has no linked lines.
+ */
+export async function paymentsFor(repo: UserRepository, goal: Goal, todayIso: string): Promise<number | null> {
+  if (!goal.budgetItemIds.length) return null;
+  const now = monthOf(new Date(`${todayIso}T12:00:00`));
+  let total = 0;
+  for (let m = goal.startDate.slice(0, 7), n = 0; m <= now && n < 600; m = nextMonth(m), n++) {
+    for (const t of await repo.listBudgetTransactions(m)) {
+      if (t.itemId !== null && goal.budgetItemIds.includes(t.itemId) && t.date >= goal.startDate && t.date <= todayIso) total += t.amount;
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/**
  * For a 'receive' goal: what has come in on its Budget income lines since it started, month by month.
  * Every month from the start to the target date is listed; months that haven't come yet have no amount.
  * The amount due each month is the target spread evenly over those months.

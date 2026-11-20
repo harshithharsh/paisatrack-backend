@@ -5,7 +5,7 @@ import { amountCounting, availableDebts, computeGoalProgress, outstandingOn, ove
 import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
-import { receiptsFor } from '../services/goalReceipts.js';
+import { paymentsFor, receiptsFor } from '../services/goalReceipts.js';
 import { portfolioView } from '../services/portfolioView.js';
 
 const isoDate = z
@@ -71,6 +71,8 @@ export interface GoalWriter {
   list: (repo: UserRepository) => Promise<Record<string, unknown>>;
   create: (repo: UserRepository, body: unknown) => Promise<GoalResult>;
   update: (repo: UserRepository, id: number, body: unknown) => Promise<GoalResult>;
+  /** Closes an achieved goal, freezing its final amount. Refused for a goal that isn't achieved yet. */
+  close: (repo: UserRepository, id: number) => Promise<GoalResult>;
 }
 export type GoalsRouter = Router & { writer: GoalWriter };
 
@@ -156,6 +158,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
       asOf: snap?.capturedAt ?? null,
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
       goals: await withBudget(repo, await Promise.all(goals.map(async (g) => {
+        if (g.kind === 'payoff') return computeGoalProgress(g, holdings, today(), debts, await paymentsFor(repo, g, today()));
         if (g.kind !== 'receive') return computeGoalProgress(g, holdings, today(), debts);
         const { total, schedule } = await receiptsFor(repo, g, today());
         return { ...computeGoalProgress(g, holdings, today(), debts, total), schedule };
@@ -219,6 +222,22 @@ export function goalsRouter({ dataSource, today = localToday }: {
     return goal ? { ok: true, goal } : notFound;
   };
 
+  /** Closes an achieved goal (the Goals page and Rupa both use this). */
+  const close = async (repo: UserRepository, id: number): Promise<GoalResult> => {
+    const goal = (await repo.listGoals()).find((g) => g.id === id);
+    if (!goal) return { ok: false, status: 404, code: 'not_found', message: 'Goal not found' };
+    if (goal.closedAt) return { ok: false, status: 409, code: 'already_closed', message: 'This goal is already closed.' };
+    // Receive and pay-off goals count what was recorded on their Budget lines, as the Goals page shows them.
+    const fromBudget = goal.kind === 'receive' ? (await receiptsFor(repo, goal, today())).total
+      : goal.kind === 'payoff' ? await paymentsFor(repo, goal, today()) : null;
+    const progress = computeGoalProgress(goal, await holdingsNow(repo), today(), await debtsNow(repo), fromBudget);
+    if (progress.status !== 'achieved') {
+      return { ok: false, status: 409, code: 'not_achieved', message: 'Only an achieved goal can be closed. Delete it instead if you no longer need it.' };
+    }
+    const closed = await repo.setGoalClosed(goal.id, { closedAmount: progress.currentAmount! });
+    return closed ? { ok: true, goal: closed } : { ok: false, status: 404, code: 'not_found', message: 'Goal not found' };
+  };
+
   const send = (res: Response, r: GoalResult, created = false) =>
     r.ok
       ? res.status(created ? 201 : 200).json(r.goal)
@@ -238,16 +257,8 @@ export function goalsRouter({ dataSource, today = localToday }: {
 
   r.post('/:id/close', wrap(async (req, res, repo) => {
     const id = idOf(req);
-    const goal = id ? (await repo.listGoals()).find((g) => g.id === id) : undefined;
-    if (!goal) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
-    if (goal.closedAt) return res.status(409).json({ error: { code: 'already_closed', message: 'This goal is already closed.' } });
-    const progress = computeGoalProgress(goal, await holdingsNow(repo), today(), await debtsNow(repo));
-    if (progress.status !== 'achieved') {
-      return res.status(409).json({
-        error: { code: 'not_achieved', message: 'Only an achieved goal can be closed. Delete it instead if you no longer need it.' },
-      });
-    }
-    res.json(await repo.setGoalClosed(goal.id, { closedAmount: progress.currentAmount! }));
+    if (!id) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
+    send(res, await close(repo, id));
   }));
 
   r.patch('/:id/enabled', wrap(async (req, res, repo) => {
@@ -275,5 +286,5 @@ export function goalsRouter({ dataSource, today = localToday }: {
     res.status(204).end();
   }));
 
-  return Object.assign(r, { writer: { list, create, update } });
+  return Object.assign(r, { writer: { list, create, update, close } });
 }

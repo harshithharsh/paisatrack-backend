@@ -142,16 +142,24 @@ export function outstandingOn(goal: Pick<GoalInput, 'liabilities'>, debts: Debt[
  * How far a goal has got. Saving goals count the current value of their assets; pay-off goals count
  * how much of the starting debt has been paid off. Both then use the same pace: a straight line from
  * where the goal started to the target on the target date.
+ *
+ * `fromBudget` is what was recorded on the goal's linked Budget lines since it started: money received for a
+ * 'receive' goal, payments made for a 'payoff' goal (null when it has no linked lines).
  */
-export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, todayIso: string, debts: Debt[] = [], received: number | null = null): GoalProgress {
+export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, todayIso: string, debts: Debt[] = [], fromBudget: number | null = null): GoalProgress {
   const payoff = goal.kind === 'payoff';
   const owed = payoff ? outstandingOn(goal, debts) : null;
-  // Pay-off: paid so far = starting debt − what is still owed (never below 0 if more was borrowed).
+  // Pay-off: paid so far is the larger of how far the debts have come down (starting debt − what they still say
+  // is owed, never below 0 if more was borrowed) and the payments recorded on the linked Budget lines. Taking the
+  // larger means a payment counts once, whether or not the debt was also edited after it.
+  const byDebt = owed?.outstanding == null ? null : round(Math.max(goal.targetAmount - owed.outstanding, 0), 2);
+  const paid = payoff && fromBudget !== null && fromBudget > 0 ? round(fromBudget, 2) : null;
+  const paymentsLead = paid !== null && (byDebt === null || paid > byDebt);
   const reached = payoff
-    ? owed!.outstanding === null ? null : round(Math.max(goal.targetAmount - owed!.outstanding, 0), 2)
-    : goal.kind === 'receive' ? received : amountCounting(goal, holdings);
+    ? paymentsLead ? paid : byDebt
+    : goal.kind === 'receive' ? fromBudget : amountCounting(goal, holdings);
   const remainingOf = (current: number) =>
-    payoff ? owed!.outstanding! : round(Math.max(goal.targetAmount - current, 0), 2);
+    payoff && !paymentsLead ? owed!.outstanding! : round(Math.max(goal.targetAmount - current, 0), 2);
   const base = {
     ...goal,
     missingAssetTypes: [] as string[],
