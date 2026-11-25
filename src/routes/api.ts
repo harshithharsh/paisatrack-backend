@@ -10,15 +10,7 @@ import { manualToLiability } from '../domain/manualLiabilities.js';
 import { hiddenHoldings, portfolioView, renameAssetType, setHiddenHoldings } from '../services/portfolioView.js';
 import { LOAN_STATUSES, statusKey, type Liability, type LoanStatus } from '../domain/types.js';
 
-const STATUS_KEY = 'liabilities:status';
-async function loanStatuses(repo: UserRepository): Promise<Record<string, LoanStatus>> {
-  try {
-    const v = JSON.parse((await repo.getSetting(STATUS_KEY)) ?? '{}');
-    return v && typeof v === 'object' ? v : {};
-  } catch {
-    return {};
-  }
-}
+import { countedAmount, LOAN_STATUS_KEY as STATUS_KEY, loanStatuses } from '../services/loanStatus.js';
 import { z } from 'zod';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
@@ -116,7 +108,13 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   r.get('/portfolio/liabilities', wrap(async (_req, res, repo) => {
     const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
     const reported = snap?.liabilities ?? null;
-    const manual = manualRows.map(manualToLiability);
+    const statuses = await loanStatuses(repo);
+    // A loan you marked Closed counts ₹0; its row keeps the amount you typed (typedAmount) for reference.
+    const manual = manualRows.map((m) => {
+      const counted = countedAmount(m, statuses);
+      const l = manualToLiability({ ...m, amount: counted });
+      return counted === m.amount ? l : { ...l, typedAmount: m.amount };
+    });
     if (!reported && manual.length === 0) {
       return res.json({
         available: false,
@@ -127,7 +125,6 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
       });
     }
     const add = (a: number | null | undefined, b: number) => (a == null ? (b ? b : null) : Math.round((a + b) * 100) / 100);
-    const statuses = await loanStatuses(repo);
     const withStatus = (l: Liability) => (l.kind === 'loan' ? { ...l, status: statuses[statusKey(l)] ?? 'active', statusKey: statusKey(l) } : l);
     const sumKind = (k: string) => manual.filter((m) => m.kind === k).reduce((x, m) => x + (m.amount ?? 0), 0);
     const manualTotal = Math.round(manual.reduce((x, m) => x + (m.amount ?? 0), 0) * 100) / 100;

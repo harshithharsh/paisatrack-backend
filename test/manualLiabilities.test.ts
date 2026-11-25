@@ -92,4 +92,27 @@ describe('loan status', () => {
     items = (await request(app).get('/api/portfolio/liabilities')).body.items;
     expect(items.find((i: { manualId: number }) => i.manualId === m.id).status).toBe('active');
   });
+
+  it('counts a loan you marked Closed as ₹0 everywhere, and its amount again once reopened', async () => {
+    const { app } = setup();
+    await request(app).post('/api/sync/refresh');
+    const gold = (await request(app).post('/api/liabilities/manual').send({ ...car, name: 'Gold Loan', amount: 92000 })).body;
+    await request(app).post('/api/liabilities/manual').send({ name: 'Borrowed from friend', kind: 'other', lender: null, amount: 5000, dueDate: null });
+    const goal = (await request(app).post('/api/goals').send({
+      name: 'Clear gold loan', kind: 'payoff', targetDate: '2027-12-31', liabilities: [{ key: `manual:${gold.id}`, name: 'Gold Loan', kind: 'loan' }],
+    })).body;
+
+    await request(app).put('/api/liabilities/status').send({ key: `manual:${gold.id}`, status: 'closed' });
+    const l = (await request(app).get('/api/portfolio/liabilities')).body;
+    expect(l).toMatchObject({ total: 412500 + 5000, loansTotal: 380000, manualTotal: 5000 });
+    expect(l.items.find((i: { manualId?: number }) => i.manualId === gold.id)).toMatchObject({ status: 'closed', amount: 0, typedAmount: 92000 });
+    expect((await request(app).get('/api/dashboard/summary')).body.summary.manualLiabilities).toEqual({ count: 2, total: 5000 });
+    const g = (await request(app).get('/api/goals')).body.goals.find((x: { id: number }) => x.id === goal.id);
+    expect(g).toMatchObject({ remainingAmount: 0, status: 'achieved' });
+    // The amount you typed is untouched.
+    expect((await request(app).get('/api/liabilities/manual')).body.liabilities[0].amount).toBe(92000);
+
+    await request(app).put('/api/liabilities/status').send({ key: `manual:${gold.id}`, status: 'active' });
+    expect((await request(app).get('/api/portfolio/liabilities')).body).toMatchObject({ total: 412500 + 97000, manualTotal: 97000 });
+  });
 });

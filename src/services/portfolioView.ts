@@ -1,3 +1,4 @@
+import { countedManualLiabilities } from './loanStatus.js';
 import { computeAllocation, computeSummary } from '../domain/calculations.js';
 import { manualToHolding } from '../domain/manual.js';
 import type { AllocationSlice, DataSource, Holding, PortfolioSummary } from '../domain/types.js';
@@ -74,7 +75,7 @@ export async function portfolioView(repo: UserRepository, dataSource: DataSource
   const [snapshot, manual, manualDebts, hidden, names] = await Promise.all([
     repo.latestSnapshot(dataSource),
     repo.listManualInvestments(),
-    repo.listManualLiabilities(),
+    countedManualLiabilities(repo),
     hiddenHoldings(repo),
     assetTypeNames(repo),
   ]);

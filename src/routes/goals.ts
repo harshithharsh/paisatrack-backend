@@ -1,3 +1,4 @@
+import { countedManualLiabilities } from '../services/loanStatus.js';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { monthOf } from '../domain/budget.js';
@@ -96,7 +97,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
     return view.available ? view.holdings : null;
   };
   const debtsNow = async (repo: UserRepository): Promise<Debt[]> => {
-    const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
+    const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource), countedManualLiabilities(repo)]);
     return availableDebts(snap?.liabilities?.items ?? [], manual);
   };
 
