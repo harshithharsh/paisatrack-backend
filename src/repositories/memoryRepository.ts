@@ -2,7 +2,7 @@ import type { DataSource } from '../domain/types.js';
 import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
-import type { BudgetAccountInput, StoredBudgetAccount } from '../domain/budget.js';
+import type { BudgetAccountInput, StoredBudgetAccount, BudgetItemSchedule, BudgetTransfer, BudgetTransferInput } from '../domain/budget.js';
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
 import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
@@ -114,6 +114,7 @@ export class MemoryUserRepository implements UserRepository {
   budgetCategories: BudgetCategory[] = [];
   budgetItems: BudgetItem[] = [];
   budgetTransactions: BudgetTransaction[] = [];
+  budgetTransfers: BudgetTransfer[] = [];
   budgetAccounts: StoredBudgetAccount[] = [];
   rewards: RewardProgram[] = [];
   private upstoxSnapshots: { fetchedAt: string; rows: unknown[] }[] = [];
@@ -267,7 +268,7 @@ export class MemoryUserRepository implements UserRepository {
     return this.liabilities.length < before;
   }
   async getBudgetPlan() {
-    return { categories: [...this.budgetCategories], items: [...this.budgetItems] };
+    return { categories: this.budgetCategories.map((c) => ({ ...c })), items: this.budgetItems.map((i) => ({ ...i, changes: [...i.changes] })) };
   }
   async replaceBudgetPlan(plan: BudgetPlanInput) {
     const keepItems = new Set<number>();
@@ -282,7 +283,7 @@ export class MemoryUserRepository implements UserRepository {
       cat.items.forEach((it, ii) => {
         let item = this.budgetItems.find((x) => x.categoryId === c!.id && x.name === it.name);
         if (item) kept++;
-        else this.budgetItems.push((item = { id: this.ids.take('item'), categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii }));
+        else this.budgetItems.push((item = { id: this.ids.take('item'), categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii, fromMonth: null, untilMonth: null, changes: [] }));
         Object.assign(item, { planned: it.planned, note: it.note, position: ii });
         keepItems.add(item.id);
         items++;
@@ -316,17 +317,21 @@ export class MemoryUserRepository implements UserRepository {
     this.budgetTransactions = this.budgetTransactions.filter((x) => x.categoryId !== id);
     return this.budgetCategories.length < before;
   }
-  async createBudgetItem(categoryId: number, input: BudgetItemInput) {
+  async createBudgetItem(categoryId: number, input: BudgetItemInput, fromMonth: string | null = null) {
     if (!this.budgetCategories.some((c) => c.id === categoryId)) return null;
-    const item = { ...input, id: this.ids.take('item'), categoryId, position: this.budgetItems.filter((x) => x.categoryId === categoryId).length };
+    if (this.budgetItems.some((x) => x.categoryId === categoryId && x.name === input.name)) throw new Error('duplicate key value violates unique constraint');
+    const item = {
+      ...input, id: this.ids.take('item'), categoryId, position: this.budgetItems.filter((x) => x.categoryId === categoryId).length,
+      fromMonth, untilMonth: null, changes: [],
+    };
     this.budgetItems.push(item);
     return item;
   }
-  async updateBudgetItem(id: number, input: BudgetItemInput) {
+  async updateBudgetItem(id: number, input: Pick<BudgetItemInput, 'name' | 'note'> & Partial<BudgetItemInput>, schedule?: BudgetItemSchedule) {
     const item = this.budgetItems.find((x) => x.id === id);
     if (!item) return null;
-    Object.assign(item, input);
-    return item;
+    Object.assign(item, { name: input.name, note: input.note }, input.planned !== undefined && !schedule ? { planned: input.planned } : {}, schedule ? { ...schedule, changes: [...schedule.changes] } : {});
+    return { ...item, changes: [...item.changes] };
   }
   async deleteBudgetItem(id: number) {
     const before = this.budgetItems.length;
@@ -389,6 +394,10 @@ export class MemoryUserRepository implements UserRepository {
     for (const t of this.budgetTransactions) {
       if (t.account?.kind === a.kind && t.account.name === a.name) t.account = { kind: input.kind, name: input.name };
     }
+    for (const t of this.budgetTransfers) {
+      if (t.from.kind === a.kind && t.from.name === a.name) t.from = { kind: input.kind, name: input.name };
+      if (t.to.kind === a.kind && t.to.name === a.name) t.to = { kind: input.kind, name: input.name };
+    }
     // Saving a balance (even the same number) makes it the new starting point for recorded transactions.
     a.balanceUpdatedAt = input.balance === null ? null : new Date().toISOString();
     Object.assign(a, input);
@@ -437,6 +446,29 @@ export class MemoryUserRepository implements UserRepository {
     const before = this.budgetTransactions.length;
     this.budgetTransactions = this.budgetTransactions.filter((x) => x.id !== id);
     return this.budgetTransactions.length < before;
+  }
+  async listBudgetTransfers(month: string) {
+    return this.budgetTransfers.filter((t) => t.date.startsWith(month)).sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id).map((t) => ({ ...t }));
+  }
+  async listBudgetTransfersCreatedAfter(at: string) {
+    const since = Date.parse(at);
+    return this.budgetTransfers.filter((t) => Date.parse(t.createdAt) > since).map((t) => ({ ...t }));
+  }
+  async createBudgetTransfer(input: BudgetTransferInput) {
+    const t = { ...input, id: this.ids.take('transfer'), createdAt: new Date().toISOString() };
+    this.budgetTransfers.push(t);
+    return { ...t };
+  }
+  async updateBudgetTransfer(id: number, input: BudgetTransferInput) {
+    const t = this.budgetTransfers.find((x) => x.id === id);
+    if (!t) return null;
+    Object.assign(t, input);
+    return { ...t };
+  }
+  async deleteBudgetTransfer(id: number) {
+    const before = this.budgetTransfers.length;
+    this.budgetTransfers = this.budgetTransfers.filter((x) => x.id !== id);
+    return this.budgetTransfers.length < before;
   }
   async savingsHistory(dataSource: DataSource, assetType: string): Promise<SavingsPoint[]> {
     return this.snapshots

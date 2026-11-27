@@ -3,7 +3,7 @@ import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../do
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { RewardEntryInput, RewardProgram, RewardProgramInput } from '../domain/rewards.js';
 import type {
-  BudgetAccountInput, BudgetCategory, BudgetItem, BudgetKind, StoredBudgetAccount, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
+  BudgetAccountInput, BudgetCategory, BudgetItem, BudgetKind, StoredBudgetAccount, BudgetItemInput, BudgetItemSchedule, BudgetPlanInput, BudgetTransfer, BudgetTransferInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
 } from '../domain/budget.js';
 import type { AllocationSlice, DataSource, Holding, LiabilitiesReport, NormalizationReport, PortfolioSummary } from '../domain/types.js';
 
@@ -162,8 +162,10 @@ export interface UserRepository {
   updateBudgetCategory(id: number, input: { name: string; kind: BudgetKind }): Promise<BudgetCategory | null>;
   /** Removes the category with its lines and transactions. */
   deleteBudgetCategory(id: number): Promise<boolean>;
-  createBudgetItem(categoryId: number, input: BudgetItemInput): Promise<BudgetItem | null>;
-  updateBudgetItem(id: number, input: BudgetItemInput): Promise<BudgetItem | null>;
+  /** `fromMonth`: the first month the line is in the plan (null = every month). */
+  createBudgetItem(categoryId: number, input: BudgetItemInput, fromMonth?: string | null): Promise<BudgetItem | null>;
+  /** Renames and re-notes the line. With `schedule`, also replaces when it is in the plan and its amounts. */
+  updateBudgetItem(id: number, input: Pick<BudgetItemInput, 'name' | 'note'> & Partial<BudgetItemInput>, schedule?: BudgetItemSchedule): Promise<BudgetItem | null>;
   deleteBudgetItem(id: number): Promise<boolean>;
   listRewardPrograms(): Promise<RewardProgram[]>;
   /** Also records the starting balance as the first history entry. Throws on a duplicate name. */
@@ -190,6 +192,13 @@ export interface UserRepository {
   createBudgetTransaction(input: BudgetTransactionInput): Promise<BudgetTransaction>;
   updateBudgetTransaction(id: number, input: BudgetTransactionInput): Promise<BudgetTransaction | null>;
   deleteBudgetTransaction(id: number): Promise<boolean>;
+  /** Transfers dated in the month (YYYY-MM), newest first. */
+  listBudgetTransfers(month: string): Promise<BudgetTransfer[]>;
+  /** Transfers recorded after `at` (any date): they move balances typed before them. */
+  listBudgetTransfersCreatedAfter(at: string): Promise<BudgetTransfer[]>;
+  createBudgetTransfer(input: BudgetTransferInput): Promise<BudgetTransfer>;
+  updateBudgetTransfer(id: number, input: BudgetTransferInput): Promise<BudgetTransfer | null>;
+  deleteBudgetTransfer(id: number): Promise<boolean>;
   /** Savings-account balances at every sync, from stored holdings. */
   savingsHistory(dataSource: DataSource, assetType: string): Promise<SavingsPoint[]>;
 }

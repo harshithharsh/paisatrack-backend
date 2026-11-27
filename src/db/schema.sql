@@ -133,6 +133,11 @@ CREATE TABLE IF NOT EXISTS budget_items (
   position     INTEGER NOT NULL DEFAULT 0,
   UNIQUE (category_id, name)
 );
+-- A line's plan over time: the month it starts, the month it ends, and its amount from a month onwards.
+-- Changing next month's plan leaves earlier months as they were.
+ALTER TABLE budget_items ADD COLUMN IF NOT EXISTS from_month TEXT CHECK (from_month ~ '^\d{4}-(0[1-9]|1[0-2])$');
+ALTER TABLE budget_items ADD COLUMN IF NOT EXISTS until_month TEXT CHECK (until_month ~ '^\d{4}-(0[1-9]|1[0-2])$');
+ALTER TABLE budget_items ADD COLUMN IF NOT EXISTS plan_changes JSONB NOT NULL DEFAULT '[]';
 -- Per-line monthly totals were replaced by transactions.
 DROP TABLE IF EXISTS budget_actuals;
 -- Money in or out against a budget category. The account is copied in by name so a transaction
@@ -356,3 +361,20 @@ ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS price_ref TEXT CHECK (pr
 ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS last_price NUMERIC;
 ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS prev_close NUMERIC;
 ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS price_at TIMESTAMPTZ;
+
+-- Money moved between two of your own accounts (a card bill paid from savings, cash to a wallet). Both balances
+-- move; it is not income or an expense, so budget totals leave it out. Accounts are named, like on transactions.
+CREATE TABLE IF NOT EXISTS budget_transfers (
+  id         SERIAL PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  txn_date   DATE NOT NULL,
+  amount     NUMERIC NOT NULL CHECK (amount > 0),
+  from_kind  TEXT NOT NULL CHECK (from_kind IN ('bank', 'credit_card', 'cash', 'wallet', 'other')),
+  from_name  TEXT NOT NULL CHECK (length(from_name) BETWEEN 1 AND 120),
+  to_kind    TEXT NOT NULL CHECK (to_kind IN ('bank', 'credit_card', 'cash', 'wallet', 'other')),
+  to_name    TEXT NOT NULL CHECK (length(to_name) BETWEEN 1 AND 120),
+  note       TEXT CHECK (length(note) <= 200),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (NOT (from_kind = to_kind AND from_name = to_name))
+);
+CREATE INDEX IF NOT EXISTS budget_transfers_user_date ON budget_transfers (user_id, txn_date);

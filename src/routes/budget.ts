@@ -1,7 +1,10 @@
 import express, { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { BudgetParseError, parseBudgetWorkbook } from '../budget/parseExcel.js';
-import { CURRENCIES, monthOf, savingsForMonth, type AccountKind, type BudgetTransaction, type Currency, type InrRates, type StoredBudgetAccount } from '../domain/budget.js';
+import {
+  activeIn, CURRENCIES, endFrom, monthOf, planFrom, plannedIn, savingsForMonth,
+  type AccountKind, type BudgetItem, type BudgetItemSchedule, type BudgetTransaction, type BudgetTransfer, type Currency, type InrRates, type StoredBudgetAccount,
+} from '../domain/budget.js';
 import type { ManualLiability } from '../domain/manualLiabilities.js';
 import type { DataSource } from '../domain/types.js';
 import type { Snapshot, UserRepository } from '../repositories/types.js';
@@ -117,12 +120,14 @@ export function startingAccounts(snapshot: Snapshot | null, manualDebts: ManualL
  * How transactions recorded on an account after you typed its balance move it: money in adds and money out
  * takes away; on a card, spending adds to what it owes and a refund takes away. A foreign-currency account counts
  * entries in its own currency as they are and the rest by their INR value at today's rate (skipped without one).
+ * Transfers move both accounts: out of the one paid from, into the one paid to (paying a card lowers what it owes).
  */
 export function sinceEntered(
   a: Pick<StoredBudgetAccount, 'kind' | 'name' | 'balance' | 'currency' | 'balanceUpdatedAt'>,
   recent: BudgetTransaction[],
   kindOf: Map<number, 'income' | 'expense'>,
   rates: InrRates | null,
+  transfers: BudgetTransfer[] = [],
 ): { change: number; count: number } {
   if (a.balance === null || !a.balanceUpdatedAt) return { change: 0, count: 0 };
   const from = Date.parse(a.balanceUpdatedAt);
@@ -135,6 +140,15 @@ export function sinceEntered(
     if (amount === null) continue;
     const moneyIn = kindOf.get(t.categoryId) === 'income';
     change += (moneyIn ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
+    count++;
+  }
+  const is = (x: { kind: string; name: string }) => x.kind === a.kind && x.name === a.name;
+  for (const t of transfers) {
+    if (Date.parse(t.createdAt) <= from || (!is(t.from) && !is(t.to))) continue;
+    const rate = inrPer(a.currency, rates);
+    const amount = a.currency === 'INR' ? t.amount : rate ? t.amount / rate : null;
+    if (amount === null) continue;
+    change += (is(t.to) ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
     count++;
   }
   return { change: r2(change), count };
@@ -153,6 +167,8 @@ export function accountsFor(
   rates: InrRates | null = null,
   /** Transactions recorded after the oldest typed balance (any date); they move balances typed before them. */
   recent: BudgetTransaction[] = [],
+  /** Transfers recorded after the oldest typed balance. */
+  recentTransfers: BudgetTransfer[] = [],
 ): BudgetAccount[] {
   const refs = referenceFigures(snapshot, manualDebts);
   const inr = (balance: number | null, currency: Currency) => {
@@ -160,7 +176,7 @@ export function accountsFor(
     return balance === null || rate === null ? null : r2(balance * rate);
   };
   const list: BudgetAccount[] = stored.map((a) => {
-    const since = sinceEntered(a, recent, kindOf, rates);
+    const since = sinceEntered(a, recent, kindOf, rates, recentTransfers);
     const balance = a.balance === null ? null : r2(a.balance + since.change);
     return {
       id: a.id, kind: a.kind, name: a.name, balance, currency: a.currency, balanceInr: inr(balance, a.currency),
@@ -185,6 +201,74 @@ export function accountsFor(
 }
 
 export type BudgetTransactionBody = z.infer<typeof txnSchema>;
+
+const accountRef = z.object({ kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', 'other']), name: z.string().trim().min(1).max(120) });
+/** Money moved between two of your own accounts. */
+export const transferSchema = z.object({
+  date: isoDate,
+  amount: z.number().finite().positive('Amount must be more than zero').max(1e13, 'Amount is too large'),
+  from: accountRef,
+  to: accountRef,
+  note: z.string().trim().max(200).nullable().default(null).transform((v) => (v ? v : null)),
+}).refine((t) => !(t.from.kind === t.to.kind && t.from.name === t.to.name), { message: 'Pick two different accounts', path: ['to'] });
+
+const planChange = z.object({ from: month, planned: money });
+/** A line's whole plan over time, as stored (for Undo). */
+export const scheduleSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  note: z.string().trim().max(500).nullable().optional(),
+  planned: money,
+  fromMonth: month.nullable(),
+  untilMonth: month.nullable(),
+  changes: z.array(planChange).max(240).transform((xs) => [...xs].sort((a, b) => a.from.localeCompare(b.from))),
+});
+
+const scheduleOf = (i: BudgetItem): BudgetItemSchedule => ({ planned: i.planned, fromMonth: i.fromMonth, untilMonth: i.untilMonth, changes: i.changes });
+
+/**
+ * Adds a line to a category from `from` onwards. A line of the same name that was taken out of the plan comes back
+ * from `from` instead (with the new amount).
+ */
+export async function addBudgetLine(repo: UserRepository, categoryId: number, input: { name: string; planned: number; note: string | null }, from: string):
+  Promise<BudgetItem | 'no_category' | 'duplicate'> {
+  const { categories, items } = await repo.getBudgetPlan();
+  if (!categories.some((c) => c.id === categoryId)) return 'no_category';
+  const same = items.find((i) => i.categoryId === categoryId && i.name.toLowerCase() === input.name.toLowerCase());
+  if (same) {
+    if (same.untilMonth === null || same.untilMonth >= from) return 'duplicate';
+    const back = planFrom({ ...scheduleOf(same), untilMonth: null }, from, input.planned);
+    return (await repo.updateBudgetItem(same.id, { name: same.name, note: input.note ?? same.note }, back)) ?? 'no_category';
+  }
+  try {
+    return (await repo.createBudgetItem(categoryId, input, from)) ?? 'no_category';
+  } catch (err) {
+    if (/unique|duplicate/i.test(String(err))) return 'duplicate';
+    throw err;
+  }
+}
+
+/**
+ * Changes a line from month `from` onwards: a new amount (and its name and note, which apply in every month), or
+ * `remove` to take it out of the plan from then. Earlier months keep the amount they had. null when the line isn't found.
+ */
+export async function changeBudgetLine(
+  repo: UserRepository, id: number,
+  c: { from: string; remove?: boolean; name?: string; planned?: number; note?: string | null },
+): Promise<{ before: BudgetItem; after: BudgetItem | null } | null> {
+  const before = (await repo.getBudgetPlan()).items.find((i) => i.id === id);
+  if (!before) return null;
+  if (c.remove) {
+    const next = endFrom(scheduleOf(before), c.from);
+    if (next === 'delete') {
+      await repo.deleteBudgetItem(id);
+      return { before, after: null };
+    }
+    return { before, after: await repo.updateBudgetItem(id, { name: before.name, note: before.note }, next) };
+  }
+  const schedule = c.planned === undefined ? scheduleOf(before) : planFrom(scheduleOf(before), c.from, c.planned);
+  const after = await repo.updateBudgetItem(id, { name: c.name ?? before.name, note: c.note === undefined ? before.note : c.note }, schedule);
+  return { before, after };
+}
 
 /** Validates a transaction and checks its category and line exist (shared by the API and the assistant). */
 export async function checkTransaction(repo: UserRepository, body: unknown):
@@ -211,10 +295,12 @@ export async function currentAccountBalances(repo: UserRepository, snapshot: Sna
   const [stored, { categories }, manualDebts] = await Promise.all([repo.listBudgetAccounts(), repo.getBudgetPlan(), repo.listManualLiabilities()]);
   if (!stored.some((a) => a.balance !== null)) return [];
   const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
-  const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
+  const [recent, recentTransfers] = anchors.length
+    ? await Promise.all([repo.listBudgetTransactionsCreatedAfter(anchors[0]), repo.listBudgetTransfersCreatedAfter(anchors[0])])
+    : [[], []];
   const kindOf = new Map(categories.map((c) => [c.id, c.kind] as [number, 'income' | 'expense']));
   const keyOf = new Map(stored.map((a) => [a.id, a.referenceKey ?? null]));
-  return accountsFor(stored, snapshot, manualDebts, [], kindOf, rates, recent)
+  return accountsFor(stored, snapshot, manualDebts, [], kindOf, rates, recent, recentTransfers)
     .filter((a) => a.id !== null)
     .map((a) => ({ ...a, referenceKey: keyOf.get(a.id!) ?? null }));
 }
@@ -227,6 +313,7 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
   fx?: FxService;
 }): BudgetRouter {
   const r = Router();
+  const thisMonth = () => monthOf(today());
   const bad = (res: Response, err: z.ZodError) => res.status(400).json({ error: { code: 'invalid', message: err.issues[0]?.message ?? 'Invalid input' } });
   const notFound = (res: Response, what = 'Budget line') => res.status(404).json({ error: { code: 'not_found', message: `${what} not found` } });
   const idOf = (req: Request) => {
@@ -245,13 +332,19 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     ]);
     const [stored, table] = await Promise.all([accountList(repo, snapshot, manualDebts), fx?.inrRates() ?? null]);
     const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
-    const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
+    const [recent, recentTransfers, transfers] = await Promise.all([
+      anchors.length ? repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [],
+      anchors.length ? repo.listBudgetTransfersCreatedAfter(anchors[0]) : [],
+      repo.listBudgetTransfers(m),
+    ]);
     const sumOf = (ts: BudgetTransaction[]) => r2(ts.reduce((a, t) => a + t.amount, 0));
 
     const cats = categories.map((c) => {
       const catTxns = txns.filter((t) => t.categoryId === c.id);
+      // That month's plan: lines in it at that month's amount, plus a line out of the plan that still has spending.
       const lines = items
-        .filter((i) => i.categoryId === c.id)
+        .filter((i) => i.categoryId === c.id && (activeIn(i, m) || catTxns.some((t) => t.itemId === i.id)))
+        .map((i) => ({ ...i, planned: activeIn(i, m) ? plannedIn(i, m) : 0 }))
         .sort((a, b) => a.position - b.position || a.id - b.id)
         .map((i) => {
           const own = catTxns.filter((t) => t.itemId === i.id);
@@ -286,7 +379,9 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
         actualExpense: r2(expense.reduce((a, c) => a + c.actual, 0)),
         transactions: txns.length,
       },
-      accounts: accountsFor(stored, snapshot, manualDebts, txns, kindOf, table?.rates ?? null, recent),
+      accounts: accountsFor(stored, snapshot, manualDebts, txns, kindOf, table?.rates ?? null, recent, recentTransfers),
+      // Money moved between your own accounts this month: not income or spending, so not in the totals.
+      transfers,
       fx: { usdInr: table?.rates.USD ?? null, rates: table?.rates ?? {}, asOf: table?.asOf ?? null },
       savings: { source: 'indmoney', assetType: SAVINGS_ASSET_TYPE, ...savingsForMonth(history, m) },
     };
@@ -357,6 +452,35 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     if (!parsed.success) return bad(res, parsed.error);
     await repo.setSetting(DEFAULT_CURRENCY_KEY, parsed.data.currency);
     res.json({ currency: parsed.data.currency, currencies: CURRENCIES });
+  }));
+
+  // Everything recorded on one account, every month, newest first: its transactions and transfers, each marked as
+  // money in or out of the account (on a card, spending is "out" and a payment or refund "in").
+  r.get('/accounts/activity', wrap(async (req, res, repo) => {
+    const parsed = accountRef.safeParse({ kind: req.query.kind, name: req.query.name });
+    if (!parsed.success) return bad(res, parsed.error);
+    const a = parsed.data;
+    const is = (x: { kind: string; name: string } | null) => !!x && x.kind === a.kind && x.name === a.name;
+    const epoch = '1970-01-01T00:00:00.000Z';
+    const [txns, transfers, { categories, items }] = await Promise.all([
+      repo.listBudgetTransactionsCreatedAfter(epoch), repo.listBudgetTransfersCreatedAfter(epoch), repo.getBudgetPlan(),
+    ]);
+    const cat = new Map(categories.map((c) => [c.id, c]));
+    const line = new Map(items.map((i) => [i.id, i.name]));
+    const entries = [
+      ...txns.filter((t) => is(t.account)).map((t) => ({
+        type: 'transaction' as const, id: t.id, date: t.date, amount: t.amount, currency: t.currency, foreignAmount: t.foreignAmount,
+        direction: cat.get(t.categoryId)?.kind === 'income' ? ('in' as const) : ('out' as const),
+        title: t.description ?? (t.itemId ? line.get(t.itemId) : null) ?? cat.get(t.categoryId)?.name ?? 'Transaction',
+        category: cat.get(t.categoryId)?.name ?? null, line: t.itemId ? line.get(t.itemId) ?? null : null,
+      })),
+      ...transfers.filter((t) => is(t.from) || is(t.to)).map((t) => ({
+        type: 'transfer' as const, id: t.id, date: t.date, amount: t.amount, currency: 'INR' as const, foreignAmount: null,
+        direction: is(t.to) ? ('in' as const) : ('out' as const),
+        title: is(t.to) ? `From ${t.from.name}` : `To ${t.to.name}`, category: null, line: null, note: t.note,
+      })),
+    ].sort((x, y) => y.date.localeCompare(x.date) || y.id - x.id);
+    res.json({ account: a, entries });
   }));
 
   r.post('/accounts', wrap(async (req, res, repo) => {
@@ -450,37 +574,75 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     res.status(204).end();
   }));
 
+  // New lines join the plan from `fromMonth` (default: this month); earlier months don't show them.
   r.post('/items', wrap(async (req, res, repo) => {
-    const parsed = itemSchema.extend({ categoryId: z.number().int().positive() }).safeParse(req.body);
+    const parsed = itemSchema.extend({ categoryId: z.number().int().positive(), fromMonth: month.optional() }).safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
-    const { categoryId, ...input } = parsed.data;
-    try {
-      const item = await repo.createBudgetItem(categoryId, input);
-      return item ? res.status(201).json(item) : notFound(res, 'Category');
-    } catch (err) {
-      if (/unique|duplicate/i.test(String(err))) return res.status(409).json({ error: { code: 'duplicate', message: 'That category already has a line with this name.' } });
-      throw err;
-    }
+    const { categoryId, fromMonth, ...input } = parsed.data;
+    const r2 = await addBudgetLine(repo, categoryId, input, fromMonth ?? thisMonth());
+    if (r2 === 'no_category') return notFound(res, 'Category');
+    if (r2 === 'duplicate') return res.status(409).json({ error: { code: 'duplicate', message: 'That category already has a line with this name.' } });
+    res.status(201).json(r2);
   }));
 
   r.get('/items/:id/history', wrap(async (req, res, repo) => {
     const id = idOf(req);
     const item = id ? (await repo.getBudgetPlan()).items.find((i) => i.id === id) : undefined;
     if (!item) return notFound(res);
-    res.json({ item: { id: item.id, name: item.name, planned: item.planned }, months: await repo.budgetLineHistory(item.id) });
+    const months = (await repo.budgetLineHistory(item.id)).map((x) => ({ ...x, planned: plannedIn(item, x.month) }));
+    res.json({ item: { id: item.id, name: item.name, planned: plannedIn(item, thisMonth()) }, months });
   }));
 
+  // A new amount applies from `fromMonth` (default: this month) onwards; earlier months keep theirs. The name and
+  // note are the line's in every month.
   r.put('/items/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
-    const parsed = itemSchema.safeParse(req.body);
+    const parsed = itemSchema.extend({ fromMonth: month.optional() }).safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
-    const item = id ? await repo.updateBudgetItem(id, parsed.data) : null;
-    return item ? res.json(item) : notFound(res);
+    const { fromMonth, ...input } = parsed.data;
+    const changed = id ? await changeBudgetLine(repo, id, { ...input, from: fromMonth ?? thisMonth() }) : null;
+    return changed ? res.json(changed.after) : notFound(res);
   }));
 
+  // Puts back a line's whole plan over time exactly (Rupa's Undo).
+  r.put('/items/:id/schedule', wrap(async (req, res, repo) => {
+    const id = idOf(req);
+    const parsed = scheduleSchema.safeParse(req.body);
+    if (!parsed.success) return bad(res, parsed.error);
+    const item = id ? (await repo.getBudgetPlan()).items.find((i) => i.id === id) : undefined;
+    if (!item) return notFound(res);
+    const { name, note, ...schedule } = parsed.data;
+    res.json(await repo.updateBudgetItem(item.id, { name: name ?? item.name, note: note === undefined ? item.note : note }, schedule));
+  }));
+
+  // Transfers between your own accounts (a card bill from savings): both balances move, budget totals don't.
+  r.post('/transfers', wrap(async (req, res, repo) => {
+    const parsed = transferSchema.safeParse(req.body);
+    if (!parsed.success) return bad(res, parsed.error);
+    res.status(201).json(await repo.createBudgetTransfer(parsed.data));
+  }));
+
+  r.put('/transfers/:id', wrap(async (req, res, repo) => {
+    const id = idOf(req);
+    const parsed = transferSchema.safeParse(req.body);
+    if (!parsed.success) return bad(res, parsed.error);
+    const t = id ? await repo.updateBudgetTransfer(id, parsed.data) : null;
+    return t ? res.json(t) : notFound(res, 'Transfer');
+  }));
+
+  r.delete('/transfers/:id', wrap(async (req, res, repo) => {
+    const id = idOf(req);
+    if (!id || !(await repo.deleteBudgetTransfer(id))) return notFound(res, 'Transfer');
+    res.status(204).end();
+  }));
+
+  // Takes the line out of the plan from `?from=YYYY-MM` (default: this month) onwards. Earlier months keep it, with
+  // their spending; a line that was never in an earlier month is deleted.
   r.delete('/items/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
-    if (!id || !(await repo.deleteBudgetItem(id))) return notFound(res);
+    const from = month.safeParse(req.query.from ?? thisMonth());
+    if (!from.success) return bad(res, from.error);
+    if (!id || !(await changeBudgetLine(repo, id, { remove: true, from: from.data }))) return notFound(res);
     res.status(204).end();
   }));
 

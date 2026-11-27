@@ -11,16 +11,78 @@ export interface BudgetItem {
   id: number;
   categoryId: number;
   name: string;
-  /** Planned monthly amount (₹). */
+  /** Planned monthly amount (₹) in its first month; later months follow `changes`. */
   planned: number;
   note: string | null;
   position: number;
+  /** First month in the plan (YYYY-MM); null = every month. */
+  fromMonth: string | null;
+  /** Last month in the plan; null = still in it. */
+  untilMonth: string | null;
+  /** The amount from a month onwards, oldest first. */
+  changes: PlanChange[];
 }
 
 export interface BudgetItemInput {
   name: string;
   planned: number;
   note: string | null;
+}
+
+/** A line's planned amount from a month onwards (until the next change). */
+export interface PlanChange {
+  /** YYYY-MM */
+  from: string;
+  planned: number;
+}
+
+/**
+ * When a line is in the plan and how much: `planned` from its first month, then each change from its month on.
+ * A past month keeps the amount it had, whatever is changed later.
+ */
+export interface BudgetItemSchedule {
+  planned: number;
+  /** First month the line is in the plan (YYYY-MM); null = every month. */
+  fromMonth: string | null;
+  /** Last month the line is in the plan; null = still in it. */
+  untilMonth: string | null;
+  /** Oldest first. */
+  changes: PlanChange[];
+}
+
+/** The month before YYYY-MM. */
+export const prevMonth = (m: string) => {
+  const [y, mo] = m.split('-').map(Number);
+  return mo === 1 ? `${y - 1}-12` : `${y}-${String(mo - 1).padStart(2, '0')}`;
+};
+
+/** Is the line in the plan in month `m`? */
+export const activeIn = (s: Pick<BudgetItemSchedule, 'fromMonth' | 'untilMonth'>, m: string) =>
+  (s.fromMonth === null || s.fromMonth <= m) && (s.untilMonth === null || s.untilMonth >= m);
+
+/** The line's planned amount in month `m`: the latest change on or before it, else its first amount. */
+export function plannedIn(s: Pick<BudgetItemSchedule, 'planned' | 'changes'>, m: string): number {
+  let amount = s.planned;
+  for (const c of s.changes) if (c.from <= m) amount = c.planned;
+  return amount;
+}
+
+/** The schedule after setting the amount to `planned` from `from` onwards. Months before `from` keep their amounts. */
+export function planFrom(s: BudgetItemSchedule, from: string, planned: number): BudgetItemSchedule {
+  // From the line's first month (or before it): the whole line changes, and it starts no later than `from`.
+  if (s.fromMonth !== null && from <= s.fromMonth) return { ...s, planned, fromMonth: from, changes: [] };
+  const earlier = s.changes.filter((c) => c.from < from);
+  const before = plannedIn({ planned: s.planned, changes: earlier }, prevMonth(from));
+  return { ...s, changes: before === planned ? earlier : [...earlier, { from, planned }] };
+}
+
+/**
+ * The schedule after removing the line from `from` onwards, or 'delete' when it was never in an earlier month
+ * (nothing in the past depends on it).
+ */
+export function endFrom(s: BudgetItemSchedule, from: string): BudgetItemSchedule | 'delete' {
+  if (s.fromMonth !== null && s.fromMonth >= from) return 'delete';
+  return { ...s, untilMonth: prevMonth(from), changes: s.changes.filter((c) => c.from < from) };
 }
 
 /** A whole plan, as read from a spreadsheet: categories in order, each with its line items. */
@@ -87,6 +149,31 @@ export interface BudgetTransactionInput {
 }
 
 export interface BudgetTransaction extends BudgetTransactionInput {
+  id: number;
+  createdAt: string;
+}
+
+/** One of your accounts, by type and name (as on a transaction). */
+export interface AccountRef {
+  kind: AccountKind;
+  name: string;
+}
+
+/**
+ * Money moved between two of your own accounts: paying a card bill from savings, moving cash to a wallet. Both
+ * balances move; it is neither income nor an expense, so budget totals leave it out.
+ */
+export interface BudgetTransferInput {
+  /** YYYY-MM-DD */
+  date: string;
+  /** INR */
+  amount: number;
+  from: AccountRef;
+  to: AccountRef;
+  note: string | null;
+}
+
+export interface BudgetTransfer extends BudgetTransferInput {
   id: number;
   createdAt: string;
 }

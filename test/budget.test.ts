@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { BudgetParseError, parseBudgetWorkbook } from '../src/budget/parseExcel.js';
 import { loadConfig } from '../src/config.js';
-import { savingsForMonth } from '../src/domain/budget.js';
+import { activeIn, endFrom, planFrom, plannedIn, prevMonth, savingsForMonth, type BudgetItemSchedule } from '../src/domain/budget.js';
 import type { Holding } from '../src/domain/types.js';
 import { MockSource } from '../src/mcp/mockSource.js';
 import { MemoryRepository } from '../src/repositories/memoryRepository.js';
@@ -178,7 +178,7 @@ describe('budget API', () => {
     const created = await request(app).post('/api/budget/categories').send({ name: 'Pets', kind: 'expense' });
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ name: 'Pets', kind: 'expense', position: 4 });
-    await request(app).post('/api/budget/items').send({ categoryId: created.body.id, name: 'Food', planned: 1500 });
+    await request(app).post('/api/budget/items').send({ categoryId: created.body.id, name: 'Food', planned: 1500, fromMonth: '2026-10' });
     await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-04', amount: 700, categoryId: created.body.id });
 
     let b = (await request(app).get('/api/budget?month=2026-10')).body;
@@ -209,7 +209,7 @@ describe('budget API', () => {
     await add('2026-10-15', 500);
     const h = (await request(app).get(`/api/budget/items/${salary.id}/history`)).body;
     expect(h.item).toEqual({ id: salary.id, name: 'Salary (in hand)', planned: 100000 });
-    expect(h.months).toEqual([{ month: '2026-09', amount: 100000, count: 1 }, { month: '2026-10', amount: 102500, count: 2 }]);
+    expect(h.months).toEqual([{ month: '2026-09', amount: 100000, count: 1, planned: 100000 }, { month: '2026-10', amount: 102500, count: 2, planned: 100000 }]);
     expect((await request(app).get('/api/budget/items/999/history')).status).toBe(404);
   });
 
@@ -406,6 +406,79 @@ describe('balances that follow your transactions', () => {
   });
 });
 
+describe('transfers between your own accounts', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('pays a card from savings: the bank goes down, the card owes less, and budget totals stay the same', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-14T09:00:00Z'));
+    const { app } = setup();
+    await importFile(app, await sampleWorkbook());
+    await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank', balance: 50000 });
+    await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Atlas', balance: 12000 });
+    const before = (await request(app).get('/api/budget?month=2026-11')).body;
+
+    vi.setSystemTime(new Date('2026-11-14T10:00:00Z'));
+    const paid = await request(app).post('/api/budget/transfers').send({
+      date: '2026-11-14', amount: 12000, from: { kind: 'bank', name: 'Union Bank' }, to: { kind: 'credit_card', name: 'Atlas' }, note: 'Card bill',
+    });
+    expect(paid.status).toBe(201);
+
+    let b = (await request(app).get('/api/budget?month=2026-11')).body;
+    const acct = (name: string) => b.accounts.find((a: { name: string }) => a.name === name);
+    expect(acct('Union Bank')).toMatchObject({ balance: 38000, sinceEntered: { change: -12000, count: 1 } });
+    expect(acct('Atlas')).toMatchObject({ balance: 0, sinceEntered: { change: -12000, count: 1 } });
+    expect(b.totals).toEqual(before.totals);
+    expect(b.transfers).toEqual([expect.objectContaining({ id: paid.body.id, amount: 12000, note: 'Card bill' })]);
+    expect((await request(app).get('/api/budget?month=2026-12')).body.transfers).toEqual([]);
+
+    // Edit and delete put the balances back.
+    await request(app).put(`/api/budget/transfers/${paid.body.id}`).send({ ...paid.body, amount: 5000 });
+    b = (await request(app).get('/api/budget?month=2026-11')).body;
+    expect(acct('Union Bank').balance).toBe(45000);
+    expect(acct('Atlas').balance).toBe(7000);
+    expect((await request(app).delete(`/api/budget/transfers/${paid.body.id}`)).status).toBe(204);
+    b = (await request(app).get('/api/budget?month=2026-11')).body;
+    expect(acct('Union Bank').balance).toBe(50000);
+    expect(acct('Atlas').balance).toBe(12000);
+  });
+
+  it('lists everything recorded on one account, every month, as money in or out of it', async () => {
+    const { app } = setup();
+    await importFile(app, await sampleWorkbook());
+    const b = (await request(app).get('/api/budget?month=2026-10')).body;
+    const living = catNamed(b, 'Daily Living (variable)');
+    const salary = lineNamed(b, 'Salary (in hand)');
+    const bank = { kind: 'bank', name: 'Union Bank' };
+    await request(app).post('/api/budget/transactions').send({ date: '2026-10-03', amount: 500, categoryId: living.id, account: bank, description: 'Groceries' });
+    await request(app).post('/api/budget/transactions').send({ date: '2026-11-01', amount: 100000, categoryId: salary.categoryId, itemId: salary.id, account: bank });
+    await request(app).post('/api/budget/transactions').send({ date: '2026-11-02', amount: 99, categoryId: living.id, account: { kind: 'cash', name: 'Cash' } });
+    await request(app).post('/api/budget/transfers').send({ date: '2026-11-05', amount: 12000, from: bank, to: { kind: 'credit_card', name: 'Atlas' } });
+
+    const res = await request(app).get('/api/budget/accounts/activity?kind=bank&name=Union%20Bank');
+    expect(res.body.entries.map((e: { type: string; date: string; direction: string; title: string }) => [e.type, e.date, e.direction, e.title])).toEqual([
+      ['transfer', '2026-11-05', 'out', 'To Atlas'],
+      ['transaction', '2026-11-01', 'in', 'Salary (in hand)'],
+      ['transaction', '2026-10-03', 'out', 'Groceries'],
+    ]);
+    const card = (await request(app).get('/api/budget/accounts/activity?kind=credit_card&name=Atlas')).body.entries;
+    expect(card).toEqual([expect.objectContaining({ type: 'transfer', direction: 'in', title: 'From Union Bank', amount: 12000 })]);
+    expect((await request(app).get('/api/budget/accounts/activity?kind=bank')).status).toBe(400);
+  });
+
+  it('refuses a transfer to the same account, and follows an account rename', async () => {
+    const { app } = setup();
+    const bank = (await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank', balance: 100 })).body;
+    const same = await request(app).post('/api/budget/transfers').send({ date: '2026-11-14', amount: 10, from: { kind: 'bank', name: 'Union Bank' }, to: { kind: 'bank', name: 'Union Bank' } });
+    expect(same.status).toBe(400);
+    expect(same.body.error.message).toBe('Pick two different accounts');
+    await request(app).post('/api/budget/transfers').send({ date: '2026-11-14', amount: 10, from: { kind: 'bank', name: 'Union Bank' }, to: { kind: 'cash', name: 'Cash' } });
+    await request(app).put(`/api/budget/accounts/${bank.id}`).send({ kind: 'bank', name: 'Union Bank of India', balance: 100 });
+    const t = (await request(app).get('/api/budget?month=2026-11')).body.transfers[0];
+    expect(t.from).toEqual({ kind: 'bank', name: 'Union Bank of India' });
+  });
+});
+
 describe('exchange rate service', () => {
   const reply = (rate: number) => new Response(JSON.stringify({ result: 'success', rates: { INR: rate }, time_last_update_utc: 'Sat, 07 Nov 2026 00:02:31 +0000' }));
   it('caches the rate, refreshes it when stale, and keeps the last good rate if a refresh fails', async () => {
@@ -458,5 +531,72 @@ describe('cash flow', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('a plan that changes from a month onwards', () => {
+  const s = (o: Partial<BudgetItemSchedule> = {}): BudgetItemSchedule => ({ planned: 25000, fromMonth: null, untilMonth: null, changes: [], ...o });
+
+  it('keeps earlier months at their amount when the plan changes later', () => {
+    const next = planFrom(s(), '2027-01', 27000);
+    expect(plannedIn(next, '2026-12')).toBe(25000);
+    expect(plannedIn(next, '2027-01')).toBe(27000);
+    expect(plannedIn(next, '2027-06')).toBe(27000);
+    // A later change replaces what came after it, and the same amount again adds nothing.
+    const again = planFrom(planFrom(next, '2027-04', 30000), '2027-02', 28000);
+    expect(again.changes).toEqual([{ from: '2027-01', planned: 27000 }, { from: '2027-02', planned: 28000 }]);
+    expect(planFrom(next, '2027-03', 27000).changes).toEqual(next.changes);
+  });
+
+  it('ends a line after a month, or deletes one that was never in an earlier month', () => {
+    const ended = endFrom(s({ changes: [{ from: '2027-03', planned: 1 }] }), '2027-02');
+    expect(ended).toMatchObject({ untilMonth: '2027-01', changes: [] });
+    expect(activeIn(ended as BudgetItemSchedule, '2027-01')).toBe(true);
+    expect(activeIn(ended as BudgetItemSchedule, '2027-02')).toBe(false);
+    expect(endFrom(s({ fromMonth: '2027-02' }), '2027-02')).toBe('delete');
+    expect(prevMonth('2027-01')).toBe('2026-12');
+  });
+
+  it('changes, adds and removes lines from a month without touching earlier months', async () => {
+    const { app } = setup();
+    await importFile(app, await sampleWorkbook());
+    const month = async (m: string) => (await request(app).get(`/api/budget?month=${m}`)).body;
+    const fuel = lineNamed(await month('2026-12'), 'Fuel / transport');
+
+    // Fuel goes to ₹9,000 from January: December is unchanged.
+    const changed = await request(app).put(`/api/budget/items/${fuel.id}`).send({ name: fuel.name, planned: 9000, note: null, fromMonth: '2027-01' });
+    expect(changed.status).toBe(200);
+    expect(lineNamed(await month('2026-12'), 'Fuel / transport')).toMatchObject({ planned: 13000 });
+    expect(lineNamed(await month('2027-01'), 'Fuel / transport')).toMatchObject({ planned: 9000 });
+    expect((await month('2026-12')).totals.plannedExpense - (await month('2027-01')).totals.plannedExpense).toBe(4000);
+
+    // A gym line from February only.
+    const cat = catNamed(await month('2027-02'), 'Daily Living (variable)');
+    const gym = (await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Gym', planned: 2500, fromMonth: '2027-02' })).body;
+    expect(lineNamed(await month('2027-01'), 'Gym')).toBeUndefined();
+    expect(lineNamed(await month('2027-02'), 'Gym')).toMatchObject({ planned: 2500 });
+
+    // Groceries leave the plan from March; February still has them, and spending recorded in March still shows.
+    const groceries = lineNamed(await month('2027-02'), 'Groceries & household');
+    expect((await request(app).delete(`/api/budget/items/${groceries.id}?from=2027-03`)).status).toBe(204);
+    expect(lineNamed(await month('2027-02'), 'Groceries & household')).toMatchObject({ planned: 2000 });
+    expect(lineNamed(await month('2027-03'), 'Groceries & household')).toBeUndefined();
+    await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2027-03-04', amount: 300, categoryId: cat.id, itemId: groceries.id });
+    expect(lineNamed(await month('2027-03'), 'Groceries & household')).toMatchObject({ planned: 0, actual: 300 });
+
+    // Adding it again later brings it back from then, with its earlier months kept.
+    const back = await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Groceries & household', planned: 2200, fromMonth: '2027-05' });
+    expect(back.status).toBe(201);
+    expect(back.body.id).toBe(groceries.id);
+    expect(lineNamed(await month('2027-02'), 'Groceries & household')).toMatchObject({ planned: 2000 });
+    expect(lineNamed(await month('2027-05'), 'Groceries & household')).toMatchObject({ planned: 2200 });
+
+    // Removing a line from the month it started deletes it.
+    expect((await request(app).delete(`/api/budget/items/${gym.id}?from=2027-02`)).status).toBe(204);
+    expect(lineNamed(await month('2027-02'), 'Gym')).toBeUndefined();
+    // Undo puts a whole plan back exactly.
+    const undo = await request(app).put(`/api/budget/items/${fuel.id}/schedule`).send({ planned: 13000, fromMonth: null, untilMonth: null, changes: [] });
+    expect(undo.body).toMatchObject({ planned: 13000, changes: [] });
+    expect(lineNamed(await month('2027-01'), 'Fuel / transport')).toMatchObject({ planned: 13000 });
   });
 });

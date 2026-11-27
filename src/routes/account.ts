@@ -12,10 +12,11 @@ const SETTING_KEYS = ['consent:privacy', 'assistant:provider', 'assistant:model'
 export function accountRouter(): Router {
   const r = Router();
   r.get('/export', wrap(async (_req, res, repo) => {
-    const [plan, accounts, transactions, goals, investments, liabilities, rewards, settings] = await Promise.all([
+    const [plan, accounts, transactions, transfers, goals, investments, liabilities, rewards, settings] = await Promise.all([
       repo.getBudgetPlan(),
       repo.listBudgetAccounts(),
       repo.listBudgetTransactionsCreatedAfter('1970-01-01T00:00:00.000Z'),
+      repo.listBudgetTransfersCreatedAfter('1970-01-01T00:00:00.000Z'),
       repo.listGoals(),
       repo.listManualInvestments(),
       repo.listManualLiabilities(),
@@ -25,7 +26,7 @@ export function accountRouter(): Router {
     res.setHeader('Content-Disposition', `attachment; filename="paisatrack-data-${new Date().toISOString().slice(0, 10)}.json"`);
     res.json({
       exportedAt: new Date().toISOString(),
-      budget: { categories: plan.categories, lines: plan.items, accounts, transactions },
+      budget: { categories: plan.categories, lines: plan.items, accounts, transactions, transfers },
       goals,
       investments,
       liabilities,

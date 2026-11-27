@@ -1,7 +1,7 @@
 import { countedManualLiabilities } from '../services/loanStatus.js';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { monthOf } from '../domain/budget.js';
+import { monthOf, plannedIn } from '../domain/budget.js';
 import { amountCounting, availableDebts, computeGoalProgress, outstandingOn, overlaps, type Debt, type Goal, type GoalProgress } from '../domain/goals.js';
 import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
@@ -139,7 +139,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
       const lines = items
         .filter((i) => p.budgetItemIds.includes(i.id))
         .map((i) => ({
-          id: i.id, name: i.name, planned: i.planned,
+          id: i.id, name: i.name, planned: plannedIn(i, monthOf(new Date(`${today()}T12:00:00`))),
           paidThisMonth: Math.round(txns.filter((t) => t.itemId === i.id).reduce((a, t) => a + t.amount, 0) * 100) / 100,
         }));
       if (!lines.length) return p;
@@ -186,7 +186,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
       availableBudgetLines: items
         .map((i) => {
           const c = categories.find((x) => x.id === i.categoryId);
-          return { id: i.id, name: i.name, planned: i.planned, category: c?.name ?? '', kind: c?.kind ?? 'expense' };
+          return { id: i.id, name: i.name, planned: plannedIn(i, monthOf(new Date(`${today()}T12:00:00`))), category: c?.name ?? '', kind: c?.kind ?? 'expense' };
         })
         .sort((a, b) => Number(/debt|emi|loan/i.test(b.category)) - Number(/debt|emi|loan/i.test(a.category))),
     };

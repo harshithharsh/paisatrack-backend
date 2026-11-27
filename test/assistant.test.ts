@@ -172,6 +172,55 @@ describe('assistant chat', () => {
     expect((await request(app).get('/api/budget?month=2026-11')).body.transactions[0]).toMatchObject({ amount: 200, description: 'Food' });
   });
 
+  it('changes the plan from a month onwards with undo, leaving earlier months as they were', async () => {
+    const holder: { create?: CreateMessage } = {};
+    const { app, food, eatingOut } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    holder.create = scripted([
+      {
+        stop: 'tool_use',
+        content: [
+          tool('a', 'change_budget_line', { line_id: eatingOut.id, from_month: '2030-01', planned: 3000 }),
+          tool('b', 'add_budget_line', { category_id: food.id, name: 'Gym', planned: 2500, from_month: '2030-02' }),
+        ],
+      },
+      { stop: 'end_turn', content: [text('Done.')] },
+    ]).create;
+    const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'from jan 2030 eating out is 3000, and add gym 2500 from feb' }] });
+    expect(res.body.changes.map((c: { summary: string }) => c.summary)).toEqual([
+      '“Eating out” planned at ₹3,000 a month from 2030-01',
+      'Added budget line “Gym” (₹2,500 a month from 2030-02)',
+    ]);
+    const line = async (m: string, name: string) =>
+      (await request(app).get(`/api/budget?month=${m}`)).body.categories[0].items.find((i: { name: string }) => i.name === name);
+    expect((await line('2029-12', 'Eating out')).planned).toBe(2000);
+    expect((await line('2030-01', 'Eating out')).planned).toBe(3000);
+    expect(await line('2030-01', 'Gym')).toBeUndefined();
+    expect((await line('2030-02', 'Gym')).planned).toBe(2500);
+
+    const [change, add] = res.body.changes;
+    await request(app).put(`/api${change.undo.path}`).send(change.undo.body);
+    expect((await request(app).delete(`/api${add.undo.path}`)).status).toBe(204);
+    expect((await line('2030-01', 'Eating out')).planned).toBe(2000);
+    expect(await line('2030-02', 'Gym')).toBeUndefined();
+  });
+
+  it('records a card bill paid from the bank as one transfer, with undo', async () => {
+    const holder: { create?: CreateMessage } = {};
+    const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    holder.create = scripted([
+      { stop: 'tool_use', content: [tool('a', 'add_transfer', { date: '2026-11-14', amount: 1500, from_account: { kind: 'bank', name: 'Union Bank Of India' }, to_account: { kind: 'credit_card', name: 'Atlas' }, note: 'Card bill' })] },
+      { stop: 'end_turn', content: [text('Recorded.')] },
+    ]).create;
+    const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'paid atlas bill 1500 from union bank' }] });
+    expect(res.body.changes.map((c: { summary: string }) => c.summary)).toEqual(['Moved ₹1,500 from Union Bank Of India to Atlas · 2026-11-14']);
+    let b = (await request(app).get('/api/budget?month=2026-11')).body;
+    expect(b.transfers).toHaveLength(1);
+    expect(b.transactions).toEqual([]);
+    expect((await request(app).delete(`/api${res.body.changes[0].undo.path}`)).status).toBe(204);
+    b = (await request(app).get('/api/budget?month=2026-11')).body;
+    expect(b.transfers).toEqual([]);
+  });
+
   it('says plainly when the key is rejected, and rejects a conversation that does not end with you', async () => {
     const create: CreateMessage = async () => { throw new Anthropic.AuthenticationError(401, {}, 'invalid x-api-key', new Headers()); };
     const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create });

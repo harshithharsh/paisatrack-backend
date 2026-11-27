@@ -6,7 +6,7 @@ import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type {
-  AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
+  AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint, BudgetItemSchedule, PlanChange, BudgetTransfer, BudgetTransferInput,
 } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 import { OWNER_ID } from './types.js';
@@ -77,6 +77,23 @@ function toBudgetItem(r: Record<string, unknown>): BudgetItem {
     planned: Number(r.planned),
     note: (r.note as string) ?? null,
     position: r.position as number,
+    fromMonth: (r.from_month as string) ?? null,
+    untilMonth: (r.until_month as string) ?? null,
+    changes: ((r.plan_changes as PlanChange[]) ?? []).map((c) => ({ from: c.from, planned: Number(c.planned) })),
+  };
+}
+
+const TRANSFER_COLUMNS = `id, to_char(txn_date, 'YYYY-MM-DD') AS txn_date, amount, from_kind, from_name, to_kind, to_name, note, created_at`;
+
+function toTransfer(r: Record<string, unknown>): BudgetTransfer {
+  return {
+    id: r.id as number,
+    date: r.txn_date as string,
+    amount: Number(r.amount),
+    from: { kind: r.from_kind as BudgetTransfer['from']['kind'], name: r.from_name as string },
+    to: { kind: r.to_kind as BudgetTransfer['to']['kind'], name: r.to_name as string },
+    note: (r.note as string) ?? null,
+    createdAt: (r.created_at as Date).toISOString(),
   };
 }
 
@@ -272,7 +289,7 @@ export class PgRepository implements Repository {
   async deleteUser(id: number) {
     if (id === OWNER_ID) throw new Error('The owner account cannot be deleted');
     // Children before parents; all in one transaction so an account is never left half-deleted.
-    const tables = ['reward_entries', 'reward_programs', 'budget_transactions', 'budget_items', 'budget_categories', 'budget_accounts',
+    const tables = ['reward_entries', 'reward_programs', 'budget_transfers', 'budget_transactions', 'budget_items', 'budget_categories', 'budget_accounts',
       'goals', 'holdings', 'raw_payloads', 'portfolio_snapshots', 'sync_runs', 'upstox_snapshots', 'manual_investments',
       'manual_liabilities', 'user_settings', 'sessions'];
     const client = await this.pool.connect();
@@ -638,22 +655,28 @@ class PgUserRepository implements UserRepository {
     return (rowCount ?? 0) > 0;
   }
 
-  async createBudgetItem(categoryId: number, input: BudgetItemInput) {
+  async createBudgetItem(categoryId: number, input: BudgetItemInput, fromMonth: string | null = null) {
     const { rows } = await this.pool.query(
-      `INSERT INTO budget_items (category_id, name, planned, note, position, user_id)
-       SELECT c.id, $2, $3, $4, (SELECT COALESCE(MAX(position) + 1, 0) FROM budget_items WHERE category_id = c.id), c.user_id
+      `INSERT INTO budget_items (category_id, name, planned, note, position, user_id, from_month)
+       SELECT c.id, $2, $3, $4, (SELECT COALESCE(MAX(position) + 1, 0) FROM budget_items WHERE category_id = c.id), c.user_id, $6
        FROM budget_categories c WHERE c.id = $1 AND c.user_id = $5
        RETURNING *`,
-      [categoryId, input.name, input.planned, input.note, this.uid],
+      [categoryId, input.name, input.planned, input.note, this.uid, fromMonth],
     );
     return rows[0] ? toBudgetItem(rows[0]) : null;
   }
 
-  async updateBudgetItem(id: number, input: BudgetItemInput) {
-    const { rows } = await this.pool.query(
-      'UPDATE budget_items SET name = $2, planned = $3, note = $4 WHERE id = $1 AND user_id = $5 RETURNING *',
-      [id, input.name, input.planned, input.note, this.uid],
-    );
+  async updateBudgetItem(id: number, input: Pick<BudgetItemInput, 'name' | 'note'> & Partial<BudgetItemInput>, schedule?: BudgetItemSchedule) {
+    const { rows } = schedule
+      ? await this.pool.query(
+          `UPDATE budget_items SET name = $2, note = $3, planned = $4, from_month = $5, until_month = $6, plan_changes = $7
+           WHERE id = $1 AND user_id = $8 RETURNING *`,
+          [id, input.name, input.note, schedule.planned, schedule.fromMonth, schedule.untilMonth, JSON.stringify(schedule.changes), this.uid],
+        )
+      : await this.pool.query(
+          'UPDATE budget_items SET name = $2, note = $3, planned = COALESCE($4, planned) WHERE id = $1 AND user_id = $5 RETURNING *',
+          [id, input.name, input.note, input.planned ?? null, this.uid],
+        );
     return rows[0] ? toBudgetItem(rows[0]) : null;
   }
 
@@ -841,9 +864,17 @@ class PgUserRepository implements UserRepository {
          WHERE id = $1 AND user_id = $6 RETURNING ${ACCOUNT_COLUMNS}`,
         [id, a.kind, a.name, a.balance, a.currency, this.uid],
       );
-      // Transactions name their account, so a rename carries over to them.
+      // Transactions and transfers name their account, so a rename carries over to them.
       await client.query(
         'UPDATE budget_transactions SET account_kind = $3, account_name = $4 WHERE user_id = $5 AND account_kind = $1 AND account_name = $2',
+        [before.rows[0].kind, before.rows[0].name, a.kind, a.name, this.uid],
+      );
+      await client.query(
+        'UPDATE budget_transfers SET from_kind = $3, from_name = $4 WHERE user_id = $5 AND from_kind = $1 AND from_name = $2',
+        [before.rows[0].kind, before.rows[0].name, a.kind, a.name, this.uid],
+      );
+      await client.query(
+        'UPDATE budget_transfers SET to_kind = $3, to_name = $4 WHERE user_id = $5 AND to_kind = $1 AND to_name = $2',
         [before.rows[0].kind, before.rows[0].name, a.kind, a.name, this.uid],
       );
       await client.query('COMMIT');
@@ -863,6 +894,44 @@ class PgUserRepository implements UserRepository {
 
   async deleteBudgetTransaction(id: number) {
     const { rowCount } = await this.pool.query('DELETE FROM budget_transactions WHERE id = $1 AND user_id = $2', [id, this.uid]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async listBudgetTransfers(month: string) {
+    const { rows } = await this.pool.query(
+      `SELECT ${TRANSFER_COLUMNS} FROM budget_transfers
+       WHERE user_id = $2 AND txn_date >= to_date($1, 'YYYY-MM') AND txn_date < to_date($1, 'YYYY-MM') + interval '1 month'
+       ORDER BY txn_date DESC, id DESC`,
+      [month, this.uid],
+    );
+    return rows.map(toTransfer);
+  }
+
+  async listBudgetTransfersCreatedAfter(at: string) {
+    const { rows } = await this.pool.query(`SELECT ${TRANSFER_COLUMNS} FROM budget_transfers WHERE user_id = $2 AND created_at > $1::timestamptz`, [at, this.uid]);
+    return rows.map(toTransfer);
+  }
+
+  async createBudgetTransfer(t: BudgetTransferInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO budget_transfers (txn_date, amount, from_kind, from_name, to_kind, to_name, note, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${TRANSFER_COLUMNS}`,
+      [t.date, t.amount, t.from.kind, t.from.name, t.to.kind, t.to.name, t.note, this.uid],
+    );
+    return toTransfer(rows[0]);
+  }
+
+  async updateBudgetTransfer(id: number, t: BudgetTransferInput) {
+    const { rows } = await this.pool.query(
+      `UPDATE budget_transfers SET txn_date = $2, amount = $3, from_kind = $4, from_name = $5, to_kind = $6, to_name = $7, note = $8
+       WHERE id = $1 AND user_id = $9 RETURNING ${TRANSFER_COLUMNS}`,
+      [id, t.date, t.amount, t.from.kind, t.from.name, t.to.kind, t.to.name, t.note, this.uid],
+    );
+    return rows[0] ? toTransfer(rows[0]) : null;
+  }
+
+  async deleteBudgetTransfer(id: number) {
+    const { rowCount } = await this.pool.query('DELETE FROM budget_transfers WHERE id = $1 AND user_id = $2', [id, this.uid]);
     return (rowCount ?? 0) > 0;
   }
 
