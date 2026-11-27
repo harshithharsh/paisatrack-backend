@@ -159,6 +159,8 @@ ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_kind_check;
 ALTER TABLE goals ADD CONSTRAINT goals_kind_check CHECK (kind IN ('save', 'payoff', 'receive'));
 ALTER TABLE goals ADD COLUMN IF NOT EXISTS liabilities JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE goals ADD COLUMN IF NOT EXISTS budget_item_ids INTEGER[] NOT NULL DEFAULT '{}';
+-- Saving goals can count reward programs (miles, hotel points) at your own ₹ estimate of them.
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS reward_ids INTEGER[] NOT NULL DEFAULT '{}';
 
 -- Accounts for the Budget: your own list, with balances you type. INDmoney only supplies the
 -- first list and a reference figure (reference_key); it never changes the balance.
@@ -191,6 +193,14 @@ ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_fx_check CHEC
   OR (currency <> 'INR' AND foreign_amount > 0 AND fx_rate > 0)
 );
 ALTER TABLE budget_accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'INR' CHECK (currency IN ('INR', 'USD'));
+
+-- More currencies for transactions and accounts (same list as CURRENCIES in domain/budget.ts).
+ALTER TABLE budget_transactions DROP CONSTRAINT IF EXISTS budget_transactions_currency_check;
+ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_currency_check
+  CHECK (currency IN ('INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'));
+ALTER TABLE budget_accounts DROP CONSTRAINT IF EXISTS budget_accounts_currency_check;
+ALTER TABLE budget_accounts ADD CONSTRAINT budget_accounts_currency_check
+  CHECK (currency IN ('INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'));
 
 -- Loyalty and reward points (hotel, airline, card). Not money: kept out of every total.
 CREATE TABLE IF NOT EXISTS reward_programs (

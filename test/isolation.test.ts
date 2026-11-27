@@ -107,7 +107,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
       return { id: 'msg', type: 'message', role: 'assistant', model: params.model, content: turn.content, stop_reason: turn.stop } as unknown as Anthropic.Beta.BetaMessage;
     };
     const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock', INVITE_CODE: INVITE } as NodeJS.ProcessEnv), repo, new MockSource(), {
-      upstox: new UpstoxClient(undefined), fx: { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }) },
+      upstox: new UpstoxClient(undefined), fx: { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }), inrRates: async () => ({ rates: { INR: 1, USD: 94, EUR: 100 }, asOf: '2026-11-07T00:00:00.000Z' }) },
       env, assistantClient: () => create,
     });
     const setup = await request(app).post('/api/auth/setup').send({ name: 'Owner', email: 'owner@example.com', password: PASS_A });

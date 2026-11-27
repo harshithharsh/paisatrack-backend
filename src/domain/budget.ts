@@ -47,15 +47,18 @@ export interface AccountRef {
 }
 
 /** An account you keep in the Budget, with a balance you type yourself. */
-/** Currencies the Budget understands. Totals are always in INR; USD is kept alongside for reference. */
-export type Currency = 'INR' | 'USD';
+/** Currencies the Budget understands. Totals are always in INR; the amount in the original currency is kept alongside. */
+export const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'] as const;
+export type Currency = (typeof CURRENCIES)[number];
+/** INR per one unit of each currency (INR itself is 1). A missing entry means no rate is available. */
+export type InrRates = Partial<Record<Currency, number>>;
 
 export interface BudgetAccountInput {
   kind: AccountKind;
   name: string;
   /** Your own figure, in the account's currency: money in it, or what a card owes. null until you enter it. */
   balance: number | null;
-  /** The currency the account holds (a wallet paid in dollars is 'USD'). */
+  /** The currency the account holds (a wallet paid in dollars is 'USD', in euros 'EUR'). */
   currency: Currency;
 }
 
@@ -76,7 +79,7 @@ export interface BudgetTransactionInput {
   itemId: number | null;
   account: AccountRef | null;
   description: string | null;
-  /** 'USD' when entered in dollars: `amount` is then the INR value of foreignAmount × fxRate. */
+  /** The currency it was entered in. When not INR, `amount` is the INR value of foreignAmount × fxRate. */
   currency: Currency;
   foreignAmount: number | null;
   /** INR per unit of the foreign currency used for this transaction. */

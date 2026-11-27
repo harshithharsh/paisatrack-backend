@@ -24,9 +24,10 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
   if (!view.available) return null;
   const s = view.summary;
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-  const [snap, manualDebts, goals, month] = await Promise.all([
+  const [snap, manualDebts, goals, month, programs] = await Promise.all([
     repo.latestSnapshot(dataSource), countedManualLiabilities(repo), repo.listGoals(),
     budget.view(repo, monthOf(today)) as Promise<unknown> as Promise<MonthView>,
+    repo.listRewardPrograms(),
   ]);
   const received = await Promise.all(goals.map(async (g) => (
     g.kind === 'receive' ? (await receiptsFor(repo, g, iso)).total : g.kind === 'payoff' ? paymentsFor(repo, g, iso) : null)));
@@ -51,7 +52,7 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
     holdingsWithoutCost: s.coverage.withCurrentValue - s.coverage.withCostBasis,
     debts: debts.filter((d) => (d.amount ?? 0) > 0).map((d) => ({ name: d.name, kind: d.kind, owed: r0(d.amount) })),
     goals: goals
-      .map((g, i) => computeGoalProgress(g, view.holdings, iso, debts, received[i]))
+      .map((g, i) => computeGoalProgress(g, view.holdings, iso, debts, received[i], programs))
       .filter((g) => g.status !== 'closed' && g.status !== 'paused')
       .map((g) => ({
         name: g.name, kind: g.kind, target: r0(g.targetAmount), targetDate: g.targetDate, status: g.status,

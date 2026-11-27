@@ -1,7 +1,7 @@
 import express, { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { BudgetParseError, parseBudgetWorkbook } from '../budget/parseExcel.js';
-import { monthOf, savingsForMonth, type AccountKind, type BudgetTransaction, type StoredBudgetAccount } from '../domain/budget.js';
+import { CURRENCIES, monthOf, savingsForMonth, type AccountKind, type BudgetTransaction, type Currency, type InrRates, type StoredBudgetAccount } from '../domain/budget.js';
 import type { ManualLiability } from '../domain/manualLiabilities.js';
 import type { DataSource } from '../domain/types.js';
 import type { Snapshot, UserRepository } from '../repositories/types.js';
@@ -25,9 +25,9 @@ const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine
 }, 'Not a real date');
 export const txnSchema = z.object({
   date: isoDate,
-  // INR amount; for a dollar transaction it is worked out here from foreignAmount × fxRate.
+  // INR amount; for another currency it is worked out here from foreignAmount × fxRate.
   amount: z.number().finite().positive('Amount must be more than zero').max(1e13, 'Amount is too large').optional(),
-  currency: z.enum(['INR', 'USD']).default('INR'),
+  currency: z.enum(CURRENCIES).default('INR'),
   foreignAmount: z.number().finite().positive('Amount must be more than zero').max(1e11, 'Amount is too large').nullable().default(null),
   fxRate: z.number().finite().positive('Enter the exchange rate').max(1000, 'That exchange rate looks wrong').nullable().default(null),
   categoryId: z.number().int().positive(),
@@ -38,7 +38,7 @@ export const txnSchema = z.object({
   // Every transaction says which account the money moved through (bank, card, cash or wallet).
   if (t.account === null) ctx.addIssue({ code: 'custom', message: 'Pick the account this was paid from or received in', path: ['account'] });
   if (t.currency === 'INR' && t.amount === undefined) ctx.addIssue({ code: 'custom', message: 'Amount must be more than zero', path: ['amount'] });
-  if (t.currency !== 'INR' && t.foreignAmount === null) ctx.addIssue({ code: 'custom', message: 'Enter the amount in dollars', path: ['foreignAmount'] });
+  if (t.currency !== 'INR' && t.foreignAmount === null) ctx.addIssue({ code: 'custom', message: 'Enter the amount', path: ['foreignAmount'] });
   if (t.currency !== 'INR' && t.fxRate === null) ctx.addIssue({ code: 'custom', message: 'Enter the exchange rate', path: ['fxRate'] });
 }).transform((t) =>
   t.currency === 'INR'
@@ -53,8 +53,8 @@ export interface BudgetAccount {
   name: string;
   /** Your own figure, typed by you, in the account's currency: money in it, or what a card owes. */
   balance: number | null;
-  currency: 'INR' | 'USD';
-  /** The balance in INR (converted at today's rate for a dollar account; null if no rate is available). */
+  currency: Currency;
+  /** The balance in INR (converted at today's rate for a foreign-currency account; null if no rate is available). */
   balanceInr: number | null;
   balanceUpdatedAt: string | null;
   /** The figure you last typed; `balance` is this plus what you recorded on the account since. */
@@ -73,8 +73,14 @@ export const accountSchema = z.object({
   kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', 'other']),
   name: z.string().trim().min(1, 'Name is required').max(120),
   balance: z.number().finite().min(-1e13).max(1e13).nullable().default(null),
-  currency: z.enum(['INR', 'USD']).default('INR'),
+  currency: z.enum(CURRENCIES).default('INR'),
 });
+
+/** The user setting holding the currency new transactions and accounts start in. */
+export const DEFAULT_CURRENCY_KEY = 'budget:default_currency';
+
+/** INR per unit of `c`, or null when today's rate is unknown. */
+export const inrPer = (c: Currency, rates: InrRates | null): number | null => (c === 'INR' ? 1 : rates?.[c] ?? null);
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -109,14 +115,14 @@ export function startingAccounts(snapshot: Snapshot | null, manualDebts: ManualL
 
 /**
  * How transactions recorded on an account after you typed its balance move it: money in adds and money out
- * takes away; on a card, spending adds to what it owes and a refund takes away. A dollar account counts dollar
- * entries as they are and rupee entries at today's rate (skipped without one).
+ * takes away; on a card, spending adds to what it owes and a refund takes away. A foreign-currency account counts
+ * entries in its own currency as they are and the rest by their INR value at today's rate (skipped without one).
  */
 export function sinceEntered(
   a: Pick<StoredBudgetAccount, 'kind' | 'name' | 'balance' | 'currency' | 'balanceUpdatedAt'>,
   recent: BudgetTransaction[],
   kindOf: Map<number, 'income' | 'expense'>,
-  usdInr: number | null,
+  rates: InrRates | null,
 ): { change: number; count: number } {
   if (a.balance === null || !a.balanceUpdatedAt) return { change: 0, count: 0 };
   const from = Date.parse(a.balanceUpdatedAt);
@@ -124,7 +130,8 @@ export function sinceEntered(
   let count = 0;
   for (const t of recent) {
     if (!t.account || t.account.kind !== a.kind || t.account.name !== a.name || Date.parse(t.createdAt) <= from) continue;
-    const amount = a.currency === 'INR' ? t.amount : t.currency === 'USD' ? t.foreignAmount : usdInr ? t.amount / usdInr : null;
+    const rate = inrPer(a.currency, rates);
+    const amount = a.currency === 'INR' ? t.amount : t.currency === a.currency ? t.foreignAmount : rate ? t.amount / rate : null;
     if (amount === null) continue;
     const moneyIn = kindOf.get(t.categoryId) === 'income';
     change += (moneyIn ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
@@ -143,15 +150,17 @@ export function accountsFor(
   manualDebts: ManualLiability[],
   txns: BudgetTransaction[],
   kindOf: Map<number, 'income' | 'expense'>,
-  usdInr: number | null = null,
+  rates: InrRates | null = null,
   /** Transactions recorded after the oldest typed balance (any date); they move balances typed before them. */
   recent: BudgetTransaction[] = [],
 ): BudgetAccount[] {
   const refs = referenceFigures(snapshot, manualDebts);
-  const inr = (balance: number | null, currency: 'INR' | 'USD') =>
-    balance === null ? null : currency === 'INR' ? balance : usdInr === null ? null : r2(balance * usdInr);
+  const inr = (balance: number | null, currency: Currency) => {
+    const rate = inrPer(currency, rates);
+    return balance === null || rate === null ? null : r2(balance * rate);
+  };
   const list: BudgetAccount[] = stored.map((a) => {
-    const since = sinceEntered(a, recent, kindOf, usdInr);
+    const since = sinceEntered(a, recent, kindOf, rates);
     const balance = a.balance === null ? null : r2(a.balance + since.change);
     return {
       id: a.id, kind: a.kind, name: a.name, balance, currency: a.currency, balanceInr: inr(balance, a.currency),
@@ -196,16 +205,16 @@ export type BudgetRouter = Router & { view: (repo: UserRepository, m: string) =>
 
 /**
  * Today's balances of the accounts on the Budget page (the figure typed plus what was recorded since), for net worth.
- * Reads only; never creates the starting accounts. Dollar accounts have no ₹ figure without `usdInr`.
+ * Reads only; never creates the starting accounts. Foreign-currency accounts have no ₹ figure without `rates`.
  */
-export async function currentAccountBalances(repo: UserRepository, snapshot: Snapshot | null, usdInr: number | null = null): Promise<(BudgetAccount & { referenceKey: string | null })[]> {
+export async function currentAccountBalances(repo: UserRepository, snapshot: Snapshot | null, rates: InrRates | null = null): Promise<(BudgetAccount & { referenceKey: string | null })[]> {
   const [stored, { categories }, manualDebts] = await Promise.all([repo.listBudgetAccounts(), repo.getBudgetPlan(), repo.listManualLiabilities()]);
   if (!stored.some((a) => a.balance !== null)) return [];
   const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
   const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
   const kindOf = new Map(categories.map((c) => [c.id, c.kind] as [number, 'income' | 'expense']));
   const keyOf = new Map(stored.map((a) => [a.id, a.referenceKey ?? null]));
-  return accountsFor(stored, snapshot, manualDebts, [], kindOf, usdInr, recent)
+  return accountsFor(stored, snapshot, manualDebts, [], kindOf, rates, recent)
     .filter((a) => a.id !== null)
     .map((a) => ({ ...a, referenceKey: keyOf.get(a.id!) ?? null }));
 }
@@ -214,7 +223,7 @@ export async function currentAccountBalances(repo: UserRepository, snapshot: Sna
 export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
   dataSource: DataSource;
   today?: () => Date;
-  /** USD → INR for dollar accounts; without it, dollar balances have no ₹ equivalent. */
+  /** Today's rates for foreign-currency accounts; without them, those balances have no ₹ equivalent. */
   fx?: FxService;
 }): BudgetRouter {
   const r = Router();
@@ -234,7 +243,7 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
       repo.latestSnapshot(dataSource),
       repo.listManualLiabilities(),
     ]);
-    const [stored, rate] = await Promise.all([accountList(repo, snapshot, manualDebts), fx?.usdInr() ?? null]);
+    const [stored, table] = await Promise.all([accountList(repo, snapshot, manualDebts), fx?.inrRates() ?? null]);
     const anchors = stored.map((x) => x.balanceUpdatedAt).filter((x): x is string => x !== null).sort();
     const recent = anchors.length ? await repo.listBudgetTransactionsCreatedAfter(anchors[0]) : [];
     const sumOf = (ts: BudgetTransaction[]) => r2(ts.reduce((a, t) => a + t.amount, 0));
@@ -277,8 +286,8 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
         actualExpense: r2(expense.reduce((a, c) => a + c.actual, 0)),
         transactions: txns.length,
       },
-      accounts: accountsFor(stored, snapshot, manualDebts, txns, kindOf, rate?.rate ?? null, recent),
-      fx: { usdInr: rate?.rate ?? null, asOf: rate?.asOf ?? null },
+      accounts: accountsFor(stored, snapshot, manualDebts, txns, kindOf, table?.rates ?? null, recent),
+      fx: { usdInr: table?.rates.USD ?? null, rates: table?.rates ?? {}, asOf: table?.asOf ?? null },
       savings: { source: 'indmoney', assetType: SAVINGS_ASSET_TYPE, ...savingsForMonth(history, m) },
     };
   };
@@ -331,10 +340,23 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     });
   }));
 
-  /** Today's USD → INR, for converting dollar entries as they are typed. */
-  r.get('/fx', wrap(async (_req, res, repo) => {
-    const rate = (await fx?.usdInr()) ?? null;
-    res.json({ usdInr: rate?.rate ?? null, asOf: rate?.asOf ?? null });
+  /** Today's rates (INR per unit of each currency), for converting foreign entries as they are typed. */
+  r.get('/fx', wrap(async (_req, res) => {
+    const table = (await fx?.inrRates()) ?? null;
+    res.json({ usdInr: table?.rates.USD ?? null, rates: table?.rates ?? {}, asOf: table?.asOf ?? null, currencies: CURRENCIES });
+  }));
+
+  /** The currency new transactions and accounts start in (Settings). Totals stay in INR whatever it is. */
+  r.get('/currency', wrap(async (_req, res, repo) => {
+    const saved = await repo.getSetting(DEFAULT_CURRENCY_KEY);
+    res.json({ currency: (CURRENCIES as readonly string[]).includes(saved ?? '') ? saved : 'INR', currencies: CURRENCIES });
+  }));
+
+  r.put('/currency', wrap(async (req, res, repo) => {
+    const parsed = z.object({ currency: z.enum(CURRENCIES) }).safeParse(req.body);
+    if (!parsed.success) return bad(res, parsed.error);
+    await repo.setSetting(DEFAULT_CURRENCY_KEY, parsed.data.currency);
+    res.json({ currency: parsed.data.currency, currencies: CURRENCIES });
   }));
 
   r.post('/accounts', wrap(async (req, res, repo) => {

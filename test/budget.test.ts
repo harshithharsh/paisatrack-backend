@@ -69,7 +69,7 @@ describe('savingsForMonth', () => {
 const setup = () => {
   const repo = new MemoryRepository();
   // A fixed rate, so tests never reach the internet.
-  const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }) };
+  const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }), inrRates: async () => ({ rates: { INR: 1, USD: 94, EUR: 100 }, asOf: '2026-11-07T00:00:00.000Z' }) };
   const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource(), { upstox: new UpstoxClient(undefined), fx });
   return { app, repo };
 };
@@ -238,9 +238,35 @@ describe('budget API', () => {
     const w = await request(app).post('/api/budget/accounts').send({ kind: 'wallet', name: 'Shutterstock', balance: 5.16, currency: 'USD' });
     expect(w.body).toMatchObject({ currency: 'USD', balance: 5.16 });
     const b = (await request(app).get('/api/budget')).body;
-    expect(b.fx).toEqual({ usdInr: 94, asOf: '2026-11-07T00:00:00.000Z' });
+    expect(b.fx).toMatchObject({ usdInr: 94, asOf: '2026-11-07T00:00:00.000Z' });
     expect(b.accounts.find((a: { name: string }) => a.name === 'Shutterstock')).toMatchObject({ balance: 5.16, currency: 'USD', balanceInr: 485.04 });
-    expect((await request(app).get('/api/budget/fx')).body).toEqual({ usdInr: 94, asOf: '2026-11-07T00:00:00.000Z' });
+    expect((await request(app).get('/api/budget/fx')).body).toMatchObject({ usdInr: 94, asOf: '2026-11-07T00:00:00.000Z' });
+  });
+
+  it('records euros and other major currencies at their rate, and keeps a euro account in euros', async () => {
+    const { app } = setup();
+    await importFile(app, await sampleWorkbook());
+    const cat = (await request(app).get('/api/budget?month=2026-10')).body.categories[2];
+    const eur = await request(app).post('/api/budget/transactions').send({
+      date: '2026-10-05', currency: 'EUR', foreignAmount: 20, fxRate: 100.5, categoryId: cat.id, account: { kind: 'wallet', name: 'Revolut EUR' },
+    });
+    expect(eur.body).toMatchObject({ currency: 'EUR', foreignAmount: 20, fxRate: 100.5, amount: 2010 });
+    expect((await request(app).post('/api/budget/transactions').send({ date: '2026-10-05', currency: 'XYZ', foreignAmount: 1, fxRate: 1, categoryId: cat.id, account: { kind: 'cash', name: 'Cash' } })).status).toBe(400);
+
+    await request(app).post('/api/budget/accounts').send({ kind: 'wallet', name: 'Euro wallet', balance: 50, currency: 'EUR' });
+    const b = (await request(app).get('/api/budget')).body;
+    expect(b.accounts.find((a: { name: string }) => a.name === 'Euro wallet')).toMatchObject({ balance: 50, currency: 'EUR', balanceInr: 5000 });
+    const fx = (await request(app).get('/api/budget/fx')).body;
+    expect(fx.rates).toMatchObject({ INR: 1, USD: 94, EUR: 100 });
+    expect(fx.currencies).toEqual(expect.arrayContaining(['INR', 'USD', 'EUR', 'GBP', 'AED', 'JPY']));
+  });
+
+  it('saves the default currency for new entries, and refuses one it does not know', async () => {
+    const { app } = setup();
+    expect((await request(app).get('/api/budget/currency')).body.currency).toBe('INR');
+    expect((await request(app).put('/api/budget/currency').send({ currency: 'GBP' })).body.currency).toBe('GBP');
+    expect((await request(app).get('/api/budget/currency')).body.currency).toBe('GBP');
+    expect((await request(app).put('/api/budget/currency').send({ currency: 'XYZ' })).status).toBe(400);
   });
 
   it('adds, edits and deletes plan lines, and validates input', async () => {
@@ -392,6 +418,13 @@ describe('exchange rate service', () => {
     t = 5000;
     expect(await fx.usdInr()).toMatchObject({ rate: 94.1392 });
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('works out every currency in rupees from the dollar-based feed', async () => {
+    const body = { result: 'success', rates: { USD: 1, INR: 94, EUR: 0.94, GBP: 0.8, JPY: 150 }, time_last_update_utc: 'Sat, 07 Nov 2026 00:02:31 +0000' };
+    const fx = createFxService({ fetcher: (async () => new Response(JSON.stringify(body))) as unknown as typeof fetch });
+    const t = await fx.inrRates();
+    expect(t?.rates).toMatchObject({ INR: 1, USD: 94, EUR: 100, GBP: 117.5, JPY: 0.6267 });
+    expect(t?.rates.AED).toBeUndefined();
   });
   it('has no rate when the source never answered', async () => {
     const fx = createFxService({ fetcher: (async () => new Response('nope', { status: 500 })) as unknown as typeof fetch });

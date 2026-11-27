@@ -29,7 +29,7 @@ function toSyncRun(r: Record<string, unknown>): SyncRun {
 }
 
 const GOAL_COLUMNS = `id, name, kind, target_amount, to_char(target_date, 'YYYY-MM-DD') AS target_date, asset_types, holdings,
-  liabilities, budget_item_ids,
+  liabilities, budget_item_ids, reward_ids,
   start_amount, to_char(start_date, 'YYYY-MM-DD') AS start_date, closed_at, closed_amount, enabled, created_at, updated_at`;
 
 function toGoal(r: Record<string, unknown>): Goal {
@@ -43,6 +43,7 @@ function toGoal(r: Record<string, unknown>): Goal {
     holdings: (r.holdings as Goal['holdings']) ?? [],
     liabilities: (r.liabilities as Goal['liabilities']) ?? [],
     budgetItemIds: (r.budget_item_ids as number[]) ?? [],
+    rewardIds: (r.reward_ids as number[]) ?? [],
     startAmount: num(r.start_amount),
     startDate: r.start_date as string,
     closedAt: iso(r.closed_at),
@@ -449,10 +450,10 @@ class PgUserRepository implements UserRepository {
 
   async createGoal(g: GoalInput, b: GoalBaseline) {
     const { rows } = await this.pool.query(
-      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date, kind, liabilities, budget_item_ids, user_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING ${GOAL_COLUMNS}`,
+      `INSERT INTO goals (name, target_amount, target_date, asset_types, holdings, start_amount, start_date, kind, liabilities, budget_item_ids, user_id, reward_ids)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING ${GOAL_COLUMNS}`,
       [g.name, g.targetAmount, g.targetDate, g.assetTypes, JSON.stringify(g.holdings), b.startAmount, b.startDate,
-        g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid],
+        g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid, g.rewardIds ?? []],
     );
     return toGoal(rows[0]);
   }
@@ -460,13 +461,13 @@ class PgUserRepository implements UserRepository {
   async updateGoal(id: number, g: GoalInput, b?: GoalBaseline) {
     const { rows } = await this.pool.query(
       `UPDATE goals SET name = $2, target_amount = $3, target_date = $4, asset_types = $5, holdings = $9,
-         kind = $10, liabilities = $11, budget_item_ids = $12,
+         kind = $10, liabilities = $11, budget_item_ids = $12, reward_ids = $14,
          start_amount = CASE WHEN $6::boolean THEN $7::numeric ELSE start_amount END,
          start_date = CASE WHEN $6::boolean THEN $8::date ELSE start_date END,
          updated_at = now()
        WHERE id = $1 AND user_id = $13 RETURNING ${GOAL_COLUMNS}`,
       [id, g.name, g.targetAmount, g.targetDate, g.assetTypes, b !== undefined, b?.startAmount ?? null, b?.startDate ?? null,
-        JSON.stringify(g.holdings), g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid],
+        JSON.stringify(g.holdings), g.kind, JSON.stringify(g.liabilities), g.budgetItemIds, this.uid, g.rewardIds ?? []],
     );
     return rows[0] ? toGoal(rows[0]) : null;
   }

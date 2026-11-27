@@ -1,4 +1,5 @@
 import { round, safePct } from './numbers.js';
+import type { RewardProgram } from './rewards.js';
 import type { Holding } from './types.js';
 
 /** A specific holding tagged to a goal. The name is kept so it still reads well if the holding is sold. */
@@ -62,6 +63,17 @@ export interface GoalInput {
   liabilities: GoalLiability[];
   /** Pay-off goals: Budget lines (usually under Debt Repayment) that pay these debts each month. Receive goals: the income lines the money arrives on. */
   budgetItemIds: number[];
+  /** Saving goals: reward programs (miles, hotel points) whose ₹ estimate counts toward the goal. */
+  rewardIds: number[];
+}
+
+/** A reward program tagged to a goal, as it stands now. */
+export interface GoalReward {
+  id: number;
+  name: string;
+  points: number;
+  /** Your ₹ estimate of the points; null counts as ₹0. */
+  value: number | null;
 }
 
 /** Where the goal started: the amount that already counted, and when. Drives "on track". */
@@ -96,6 +108,9 @@ export interface GoalProgress extends Goal {
   missingLiabilities: string[];
   /** Pay-off goals linked to Budget lines: what the budget plans each month, and what was recorded this month. */
   budget: GoalBudgetLink | null;
+  /** Saving goals: the tagged reward programs, and how much of `currentAmount` they make up. */
+  rewards: GoalReward[];
+  rewardsAmount: number;
   progressPct: number | null;
   remainingAmount: number | null;
   monthsLeft: number | null;
@@ -146,7 +161,9 @@ export function outstandingOn(goal: Pick<GoalInput, 'liabilities'>, debts: Debt[
  * `fromBudget` is what was recorded on the goal's linked Budget lines since it started: money received for a
  * 'receive' goal, payments made for a 'payoff' goal (null when it has no linked lines).
  */
-export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, todayIso: string, debts: Debt[] = [], fromBudget: number | null = null): GoalProgress {
+export function computeGoalProgress(
+  goal: Goal, holdings: Holding[] | null, todayIso: string, debts: Debt[] = [], fromBudget: number | null = null, programs: RewardProgram[] = [],
+): GoalProgress {
   const payoff = goal.kind === 'payoff';
   const owed = payoff ? outstandingOn(goal, debts) : null;
   // Pay-off: paid so far is the larger of how far the debts have come down (starting debt − what they still say
@@ -157,7 +174,7 @@ export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, toda
   const paymentsLead = paid !== null && (byDebt === null || paid > byDebt);
   const reached = payoff
     ? paymentsLead ? paid : byDebt
-    : goal.kind === 'receive' ? fromBudget : amountCounting(goal, holdings);
+    : goal.kind === 'receive' ? fromBudget : amountCounting(goal, holdings, programs);
   const remainingOf = (current: number) =>
     payoff && !paymentsLead ? owed!.outstanding! : round(Math.max(goal.targetAmount - current, 0), 2);
   const base = {
@@ -167,6 +184,8 @@ export function computeGoalProgress(goal: Goal, holdings: Holding[] | null, toda
     missingLiabilities: owed?.missing ?? [],
     outstandingAmount: owed?.outstanding ?? null,
     budget: null,
+    rewards: goal.kind === 'save' ? linkedRewards(goal, programs) : [],
+    rewardsAmount: goal.kind === 'save' ? rewardsWorth(goal, programs) : 0,
   };
 
   if (goal.closedAt) {
@@ -255,12 +274,26 @@ export function overlaps(allGoals: Goal[], holdings: Holding[] | null): string[]
  * Current value of everything the goal counts: whole asset types plus tagged holdings, each holding
  * counted once even if it matches both. Also the baseline recorded when a goal is created.
  */
-export function amountCounting(goal: Pick<GoalInput, 'assetTypes' | 'holdings'>, holdings: Holding[] | null): number | null {
-  if (!holdings) return null;
+export function amountCounting(
+  goal: Pick<GoalInput, 'assetTypes' | 'holdings'> & { rewardIds?: number[] }, holdings: Holding[] | null, programs: RewardProgram[] = [],
+): number | null {
+  const fromRewards = rewardsWorth(goal, programs);
+  if (!holdings) return fromRewards > 0 ? fromRewards : null;
   return round(
-    holdings.filter((h) => counts(goal, h) && h.currency === 'INR' && h.currentValue !== null).reduce((a, h) => a + h.currentValue!, 0),
+    holdings.filter((h) => counts(goal, h) && h.currency === 'INR' && h.currentValue !== null).reduce((a, h) => a + h.currentValue!, 0) + fromRewards,
     2,
   );
+}
+
+/** The goal's tagged reward programs that still exist. */
+export function linkedRewards(goal: { rewardIds?: number[] }, programs: RewardProgram[]): GoalReward[] {
+  const ids = goal.rewardIds ?? [];
+  return programs.filter((p) => ids.includes(p.id)).map((p) => ({ id: p.id, name: p.name, points: p.points, value: p.value }));
+}
+
+/** What the goal's tagged reward programs are worth, at your own ₹ estimate (a program without one counts ₹0). */
+export function rewardsWorth(goal: { rewardIds?: number[] }, programs: RewardProgram[]): number {
+  return round(linkedRewards(goal, programs).reduce((a, p) => a + (p.value ?? 0), 0), 2);
 }
 
 /** Every debt a pay-off goal can link: INDmoney loans and cards from the latest sync, and manual ones. */

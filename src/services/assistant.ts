@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
-import { monthOf } from '../domain/budget.js';
+import { CURRENCIES, monthOf } from '../domain/budget.js';
 import type { UserRepository } from '../repositories/types.js';
 import { accountSchema, checkTransaction, itemSchema, type BudgetRouter } from '../routes/budget.js';
 import type { GoalResult, GoalWriter } from '../routes/goals.js';
@@ -99,10 +99,10 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
       type: 'object',
       properties: {
         date: { type: 'string', description: 'YYYY-MM-DD' },
-        amount: { type: 'number', description: 'Rupees, above 0. For a dollar amount use currency USD with foreign_amount and fx_rate instead.' },
-        currency: { type: 'string', enum: ['INR', 'USD'] },
-        foreign_amount: { type: 'number', description: 'Dollars, only when currency is USD' },
-        fx_rate: { type: 'number', description: 'Rupees per dollar, only when currency is USD' },
+        amount: { type: 'number', description: 'Rupees, above 0. For another currency set currency with foreign_amount and fx_rate instead.' },
+        currency: { type: 'string', enum: [...CURRENCIES] },
+        foreign_amount: { type: 'number', description: 'The amount in that currency, only when currency is not INR' },
+        fx_rate: { type: 'number', description: 'Rupees per one unit of that currency, only when currency is not INR' },
         category_id: { type: 'integer' },
         line_id: { type: ['integer', 'null'], description: 'A line in that category, or null for the whole category' },
         account: {
@@ -275,7 +275,7 @@ const acct = z.object({ kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', '
 const inputs = {
   month: z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'month must be YYYY-MM') }),
   add: z.object({
-    date: z.string(), amount: z.number().optional(), currency: z.enum(['INR', 'USD']).optional(),
+    date: z.string(), amount: z.number().optional(), currency: z.enum(CURRENCIES).optional(),
     foreign_amount: z.number().optional(), fx_rate: z.number().optional(), category_id: z.number().int(),
     line_id: z.number().int().nullable().optional(), account: acct.optional(), description: z.string().nullable().optional(),
   }),
@@ -345,6 +345,8 @@ function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantC
       holdings: i.holding_keys ? pick(i.holding_keys, options.availableHoldings, 'holding').map((h) => ({ key: h.key, name: h.name, assetType: h.assetType })) : base?.holdings ?? [],
       liabilities: i.liability_keys ? pick(i.liability_keys, options.availableLiabilities, 'debt').map((l) => ({ key: l.key, name: l.name, kind: l.kind })) : base?.liabilities ?? [],
       budgetItemIds: i.budget_line_ids ?? base?.budgetItemIds ?? [],
+      // Rupa doesn't set reward links; an edit keeps the ones the goal has.
+      rewardIds: base?.rewardIds ?? [],
     };
   };
   const goalOrError = (r: GoalResult) => {
@@ -447,7 +449,7 @@ function toolbox(repo: UserRepository, budget: BudgetRouter, changes: AssistantC
         if (!saved) throw new ToolError(`No account ${i.account_id}`);
         const undoBody = { kind: stored.kind, name: stored.name, balance: current.balance, currency: stored.currency };
         changes.push({
-          summary: `${stored.name} balance set to ${stored.currency === 'USD' ? `$${i.balance}` : inr(i.balance)}`,
+          summary: `${stored.name} balance set to ${stored.currency === 'INR' ? inr(i.balance) : `${stored.currency} ${i.balance}`}`,
           undo: { method: 'PUT', path: `/budget/accounts/${i.account_id}`, body: undoBody },
         });
         return { id: saved.id, name: saved.name, balance: saved.balance };

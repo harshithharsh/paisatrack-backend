@@ -13,7 +13,7 @@ const h = (assetType: string, currentValue: number | null, currency = 'INR', id 
 });
 const goal = (o: Partial<Goal> = {}): Goal => ({
   id: 1, name: 'Retire', kind: 'save', targetAmount: 1000, targetDate: '2027-01-24', assetTypes: ['EPF', 'NPS'], holdings: [],
-  liabilities: [], budgetItemIds: [],
+  liabilities: [], budgetItemIds: [], rewardIds: [],
   startAmount: 400, startDate: '2026-10-24', closedAt: null, closedAmount: null, enabled: true, createdAt: '', updatedAt: '', ...o,
 });
 
@@ -100,6 +100,47 @@ describe('goals API', () => {
   };
   const body = { name: 'Emergency fund', targetAmount: 500000, targetDate: '2027-10-24', assetTypes: ['Mutual Funds', 'Mutual Funds', 'Gold'] };
 
+  it('counts tagged reward points toward a saving goal at their ₹ estimate', async () => {
+    const { app } = setup();
+    await request(app).post('/api/sync/refresh');
+    const miles = (await request(app).post('/api/rewards').send({ name: 'Air India miles', points: 40000, value: 12000 })).body;
+    const hotel = (await request(app).post('/api/rewards').send({ name: 'Marriott Bonvoy', points: 9000, value: null })).body;
+
+    // A trip goal can count rewards alone; programs that aren't yours are dropped.
+    const made = await request(app).post('/api/goals').send({ name: 'Europe trip', targetAmount: 300000, targetDate: '2027-10-24', rewardIds: [miles.id, hotel.id, 9999] });
+    expect(made.status).toBe(201);
+    expect(made.body).toMatchObject({ rewardIds: [miles.id, hotel.id], startAmount: 12000 });
+
+    let list = (await request(app).get('/api/goals')).body;
+    let trip = list.goals.find((g: { name: string }) => g.name === 'Europe trip');
+    expect(trip).toMatchObject({ currentAmount: 12000, rewardsAmount: 12000 });
+    expect(trip.rewards).toEqual([
+      { id: miles.id, name: 'Air India miles', points: 40000, value: 12000 },
+      { id: hotel.id, name: 'Marriott Bonvoy', points: 9000, value: null },
+    ]);
+    expect(list.availableRewards).toHaveLength(2);
+
+    // A new ₹ estimate on the program moves the goal.
+    await request(app).put(`/api/rewards/${hotel.id}`).send({ name: 'Marriott Bonvoy', points: 9000, value: 6000 });
+    list = (await request(app).get('/api/goals')).body;
+    trip = list.goals.find((g: { name: string }) => g.name === 'Europe trip');
+    expect(trip).toMatchObject({ currentAmount: 18000, rewardsAmount: 18000 });
+
+    // Rewards add to the holdings a goal already counts.
+    const mixed = (await request(app).post('/api/goals').send({ ...body, name: 'Mixed', rewardIds: [miles.id] })).body;
+    const plain = (await request(app).post('/api/goals').send({ ...body, name: 'Plain' })).body;
+    list = (await request(app).get('/api/goals')).body;
+    const of = (id: number) => list.goals.find((g: { id: number }) => g.id === id);
+    expect(of(mixed.id).currentAmount).toBeCloseTo(of(plain.id).currentAmount + 12000, 2);
+
+    expect(of(plain.id).rewards).toEqual([]);
+
+    // An edit that doesn't mention rewards (the web app) keeps them; an empty list removes them.
+    const tripBody = { name: 'Europe trip 2027', targetAmount: 300000, targetDate: '2027-10-24' };
+    expect((await request(app).put(`/api/goals/${made.body.id}`).send({ ...tripBody, assetTypes: ['Gold'] })).body.rewardIds).toEqual([miles.id, hotel.id]);
+    expect((await request(app).put(`/api/goals/${made.body.id}`).send({ ...tripBody, assetTypes: ['Gold'], rewardIds: [] })).body.rewardIds).toEqual([]);
+  });
+
   it('creates, lists with progress, updates and deletes a goal', async () => {
     const { app } = setup();
     await request(app).post('/api/sync/refresh');
@@ -161,7 +202,7 @@ describe('goals API', () => {
       [{ ...body, name: '  ' }, /Name is required/],
       [{ ...body, targetAmount: 0 }, /more than ₹0/],
       [{ ...body, targetDate: '2027-02-30' }, /real date/],
-      [{ ...body, assetTypes: [] }, /at least one asset type or holding/],
+      [{ ...body, assetTypes: [] }, /at least one asset type, holding or reward program/],
     ];
     for (const [b, msg] of cases) {
       const res = await request(app).post('/api/goals').send(b);

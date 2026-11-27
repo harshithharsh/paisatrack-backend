@@ -28,7 +28,7 @@ const text = (t: string) => ({ type: 'text', text: t, citations: null }) as unkn
 
 async function setup(opts: { env?: NodeJS.ProcessEnv; create?: CreateMessage } = {}) {
   const repo = new MemoryRepository();
-  const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }) };
+  const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }), inrRates: async () => ({ rates: { INR: 1, USD: 94, EUR: 100 }, asOf: '2026-11-07T00:00:00.000Z' }) };
   const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource(), {
     upstox: new UpstoxClient(undefined), fx, env: opts.env ?? {},
     assistantClient: () => opts.create ?? (async () => { throw new Error('not scripted'); }),
@@ -207,7 +207,7 @@ describe('assistant with Gemini', () => {
   async function geminiSetup(turns: Parameters<typeof fakeGemini>[0]) {
     const g = fakeGemini(turns);
     const repo = new MemoryRepository();
-    const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }) };
+    const fx = { usdInr: async () => ({ rate: 94, asOf: '2026-11-07T00:00:00.000Z' }), inrRates: async () => ({ rates: { INR: 1, USD: 94, EUR: 100 }, asOf: '2026-11-07T00:00:00.000Z' }) };
     const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource(), {
       upstox: new UpstoxClient(undefined), fx, env: {}, geminiFetch: g.fetchFn,
     });
