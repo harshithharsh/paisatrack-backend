@@ -2,7 +2,7 @@ import express, { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { BudgetParseError, parseBudgetWorkbook } from '../budget/parseExcel.js';
 import {
-  activeIn, CURRENCIES, endFrom, monthOf, planFrom, plannedIn, savingsForMonth,
+  activeIn, CURRENCIES, endFrom, isCurrency, monthOf, planFrom, plannedIn, savingsForMonth,
   type AccountKind, type BudgetItem, type BudgetItemSchedule, type BudgetTransaction, type BudgetTransfer, type Currency, type InrRates, type StoredBudgetAccount,
 } from '../domain/budget.js';
 import type { ManualLiability } from '../domain/manualLiabilities.js';
@@ -26,11 +26,14 @@ const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine
   const t = new Date(`${d}T00:00:00Z`);
   return !Number.isNaN(t.getTime()) && t.toISOString().startsWith(d);
 }, 'Not a real date');
+/** Any ISO currency code PaisaTrack knows (INR, SGD, USD…). */
+export const currencyCode = z.string().trim().toUpperCase().refine(isCurrency, 'Unknown currency');
+
 export const txnSchema = z.object({
   date: isoDate,
   // INR amount; for another currency it is worked out here from foreignAmount × fxRate.
   amount: z.number().finite().positive('Amount must be more than zero').max(1e13, 'Amount is too large').optional(),
-  currency: z.enum(CURRENCIES).default('INR'),
+  currency: currencyCode.default('INR'),
   foreignAmount: z.number().finite().positive('Amount must be more than zero').max(1e11, 'Amount is too large').nullable().default(null),
   fxRate: z.number().finite().positive('Enter the exchange rate').max(1000, 'That exchange rate looks wrong').nullable().default(null),
   categoryId: z.number().int().positive(),
@@ -76,11 +79,13 @@ export const accountSchema = z.object({
   kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', 'other']),
   name: z.string().trim().min(1, 'Name is required').max(120),
   balance: z.number().finite().min(-1e13).max(1e13).nullable().default(null),
-  currency: z.enum(CURRENCIES).default('INR'),
+  currency: currencyCode.default('INR'),
 });
 
 /** The user setting holding the currency new transactions and accounts start in. */
 export const DEFAULT_CURRENCY_KEY = 'budget:default_currency';
+/** The user setting holding the currency the app shows amounts in ("View amounts in"). */
+export const DISPLAY_CURRENCY_KEY = 'display:currency';
 
 /** INR per unit of `c`, or null when today's rate is unknown. */
 export const inrPer = (c: Currency, rates: InrRates | null): number | null => (c === 'INR' ? 1 : rates?.[c] ?? null);
@@ -444,11 +449,11 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
   /** The currency new transactions and accounts start in (Settings). Totals stay in INR whatever it is. */
   r.get('/currency', wrap(async (_req, res, repo) => {
     const saved = await repo.getSetting(DEFAULT_CURRENCY_KEY);
-    res.json({ currency: (CURRENCIES as readonly string[]).includes(saved ?? '') ? saved : 'INR', currencies: CURRENCIES });
+    res.json({ currency: isCurrency(saved) ? saved : 'INR', currencies: CURRENCIES });
   }));
 
   r.put('/currency', wrap(async (req, res, repo) => {
-    const parsed = z.object({ currency: z.enum(CURRENCIES) }).safeParse(req.body);
+    const parsed = z.object({ currency: currencyCode }).safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
     await repo.setSetting(DEFAULT_CURRENCY_KEY, parsed.data.currency);
     res.json({ currency: parsed.data.currency, currencies: CURRENCIES });
@@ -483,6 +488,22 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     res.json({ account: a, entries });
   }));
 
+  /**
+   * The currency the whole app shows amounts in ("View amounts in"): amounts are kept as they were recorded and
+   * converted for display at today's rate. INR unless set.
+   */
+  r.get('/display', wrap(async (_req, res, repo) => {
+    const saved = await repo.getSetting(DISPLAY_CURRENCY_KEY);
+    res.json({ currency: isCurrency(saved) ? saved : 'INR' });
+  }));
+
+  r.put('/display', wrap(async (req, res, repo) => {
+    const parsed = z.object({ currency: currencyCode }).safeParse(req.body);
+    if (!parsed.success) return bad(res, parsed.error);
+    await repo.setSetting(DISPLAY_CURRENCY_KEY, parsed.data.currency);
+    res.json({ currency: parsed.data.currency });
+  }));
+
   r.post('/accounts', wrap(async (req, res, repo) => {
     const parsed = accountSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
@@ -498,8 +519,11 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     const id = idOf(req);
     const parsed = accountSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
+    // An account's currency is set when it is added and never changes: its balance and history are in that currency.
+    const existing = id ? (await repo.listBudgetAccounts()).find((x) => x.id === id) : undefined;
+    if (!existing) return notFound(res, 'Account');
     try {
-      const a = id ? await repo.updateBudgetAccount(id, parsed.data) : null;
+      const a = await repo.updateBudgetAccount(existing.id, { ...parsed.data, currency: existing.currency });
       return a ? res.json(a) : notFound(res, 'Account');
     } catch (err) {
       if (isDuplicate(err)) return duplicateAccount(res);

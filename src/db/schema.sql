@@ -199,13 +199,11 @@ ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_fx_check CHEC
 );
 ALTER TABLE budget_accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'INR' CHECK (currency IN ('INR', 'USD'));
 
--- More currencies for transactions and accounts (same list as CURRENCIES in domain/budget.ts).
+-- Any currency: an ISO code (the app checks it against domain/currencies.ts).
 ALTER TABLE budget_transactions DROP CONSTRAINT IF EXISTS budget_transactions_currency_check;
-ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_currency_check
-  CHECK (currency IN ('INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'));
+ALTER TABLE budget_transactions ADD CONSTRAINT budget_transactions_currency_check CHECK (currency ~ '^[A-Z]{3}$');
 ALTER TABLE budget_accounts DROP CONSTRAINT IF EXISTS budget_accounts_currency_check;
-ALTER TABLE budget_accounts ADD CONSTRAINT budget_accounts_currency_check
-  CHECK (currency IN ('INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'));
+ALTER TABLE budget_accounts ADD CONSTRAINT budget_accounts_currency_check CHECK (currency ~ '^[A-Z]{3}$');
 
 -- Loyalty and reward points (hotel, airline, card). Not money: kept out of every total.
 CREATE TABLE IF NOT EXISTS reward_programs (

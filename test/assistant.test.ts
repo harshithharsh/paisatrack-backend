@@ -34,7 +34,7 @@ async function setup(opts: { env?: NodeJS.ProcessEnv; create?: CreateMessage } =
     assistantClient: () => opts.create ?? (async () => { throw new Error('not scripted'); }),
   });
   const food = (await request(app).post('/api/budget/categories').send({ name: 'Daily Living', kind: 'expense' })).body;
-  const eatingOut = (await request(app).post('/api/budget/items').send({ categoryId: food.id, name: 'Eating out', planned: 2000 })).body;
+  const eatingOut = (await request(app).post('/api/budget/items').send({ categoryId: food.id, name: 'Eating out', planned: 2000, fromMonth: '2026-01' })).body;
   const union = (await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank Of India', balance: 2877 })).body;
   return { app, repo, food, eatingOut, union };
 }
@@ -261,7 +261,7 @@ describe('assistant with Gemini', () => {
       upstox: new UpstoxClient(undefined), fx, env: {}, geminiFetch: g.fetchFn,
     });
     const food = (await request(app).post('/api/budget/categories').send({ name: 'Daily Living', kind: 'expense' })).body;
-    const tea = (await request(app).post('/api/budget/items').send({ categoryId: food.id, name: 'Eating out', planned: 2000 })).body;
+    const tea = (await request(app).post('/api/budget/items').send({ categoryId: food.id, name: 'Eating out', planned: 2000, fromMonth: '2026-01' })).body;
     await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank Of India', balance: 2877 });
     return { app, g, food, tea };
   }

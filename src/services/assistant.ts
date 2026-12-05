@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
-import { CURRENCIES, monthOf } from '../domain/budget.js';
+import { isCurrency, monthOf } from '../domain/budget.js';
 import type { UserRepository } from '../repositories/types.js';
 import { accountSchema, addBudgetLine, changeBudgetLine, checkTransaction, itemSchema, transferSchema, type BudgetRouter } from '../routes/budget.js';
 import type { GoalResult, GoalWriter } from '../routes/goals.js';
@@ -101,7 +101,7 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
       properties: {
         date: { type: 'string', description: 'YYYY-MM-DD' },
         amount: { type: 'number', description: 'Rupees, above 0. For another currency set currency with foreign_amount and fx_rate instead.' },
-        currency: { type: 'string', enum: [...CURRENCIES] },
+        currency: { type: 'string', description: 'ISO code of the currency it was paid in: INR, SGD, USD, EUR, AED… (default INR)' },
         foreign_amount: { type: 'number', description: 'The amount in that currency, only when currency is not INR' },
         fx_rate: { type: 'number', description: 'Rupees per one unit of that currency, only when currency is not INR' },
         category_id: { type: 'integer' },
@@ -312,7 +312,7 @@ const acct = z.object({ kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', '
 const inputs = {
   month: z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'month must be YYYY-MM') }),
   add: z.object({
-    date: z.string(), amount: z.number().optional(), currency: z.enum(CURRENCIES).optional(),
+    date: z.string(), amount: z.number().optional(), currency: z.string().trim().toUpperCase().refine(isCurrency, 'Unknown currency code').optional(),
     foreign_amount: z.number().optional(), fx_rate: z.number().optional(), category_id: z.number().int(),
     line_id: z.number().int().nullable().optional(), account: acct.optional(), description: z.string().nullable().optional(),
   }),

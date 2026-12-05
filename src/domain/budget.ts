@@ -110,8 +110,9 @@ export interface AccountRef {
 
 /** An account you keep in the Budget, with a balance you type yourself. */
 /** Currencies the Budget understands. Totals are always in INR; the amount in the original currency is kept alongside. */
-export const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF'] as const;
-export type Currency = (typeof CURRENCIES)[number];
+export { ISO_CURRENCIES as CURRENCIES, isCurrency } from './currencies.js';
+/** An ISO currency code (INR, SGD, USD…): any of CURRENCIES. */
+export type Currency = string;
 /** INR per one unit of each currency (INR itself is 1). A missing entry means no rate is available. */
 export type InrRates = Partial<Record<Currency, number>>;
 

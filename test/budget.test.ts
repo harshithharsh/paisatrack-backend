@@ -163,7 +163,7 @@ describe('budget API', () => {
     const { app } = setup();
     await importFile(app, await sampleWorkbook());
     const mine = (await request(app).post('/api/budget/categories').send({ name: 'Stock photography', kind: 'income' })).body;
-    const line = (await request(app).post('/api/budget/items').send({ categoryId: mine.id, name: 'Stock photography', planned: 0 })).body;
+    const line = (await request(app).post('/api/budget/items').send({ categoryId: mine.id, name: 'Stock photography', planned: 0, fromMonth: '2026-01' })).body;
     await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-09', amount: 2100, categoryId: mine.id, itemId: line.id });
 
     expect((await importFile(app, await sampleWorkbook())).body).toMatchObject({ categories: 4, removed: 0 });
@@ -259,6 +259,35 @@ describe('budget API', () => {
     const fx = (await request(app).get('/api/budget/fx')).body;
     expect(fx.rates).toMatchObject({ INR: 1, USD: 94, EUR: 100 });
     expect(fx.currencies).toEqual(expect.arrayContaining(['INR', 'USD', 'EUR', 'GBP', 'AED', 'JPY']));
+  });
+
+  it('accepts any world currency, and saves the currency the app shows amounts in', async () => {
+    const { app } = setup();
+    await importFile(app, await sampleWorkbook());
+    const cat = (await request(app).get('/api/budget?month=2026-10')).body.categories[2];
+    const myr = await request(app).post('/api/budget/transactions').send({
+      date: '2026-10-05', currency: 'myr', foreignAmount: 50, fxRate: 20, categoryId: cat.id, account: { kind: 'cash', name: 'Cash' },
+    });
+    expect(myr.status).toBe(201);
+    expect(myr.body).toMatchObject({ currency: 'MYR', amount: 1000 });
+    expect((await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'DBS', balance: 100, currency: 'SGD' })).status).toBe(201);
+    expect((await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Fake', balance: 1, currency: 'ABC' })).status).toBe(400);
+
+    expect((await request(app).get('/api/budget/display')).body.currency).toBe('INR');
+    expect((await request(app).put('/api/budget/display').send({ currency: 'SGD' })).body.currency).toBe('SGD');
+    expect((await request(app).get('/api/budget/display')).body.currency).toBe('SGD');
+    expect((await request(app).put('/api/budget/display').send({ currency: 'XYZ' })).status).toBe(400);
+    expect((await request(app).get('/api/budget/fx')).body.currencies.length).toBeGreaterThan(150);
+  });
+
+  it('keeps an account in the currency it was added in', async () => {
+    const { app } = setup();
+    const dbs = (await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'DBS', balance: 500, currency: 'SGD' })).body;
+    const card = (await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Atlas', balance: 100, currency: 'INR' })).body;
+    const edited = await request(app).put(`/api/budget/accounts/${dbs.id}`).send({ kind: 'bank', name: 'DBS Multiplier', balance: 600, currency: 'INR' });
+    expect(edited.body).toMatchObject({ name: 'DBS Multiplier', balance: 600, currency: 'SGD' });
+    expect((await request(app).put(`/api/budget/accounts/${card.id}`).send({ kind: 'credit_card', name: 'Atlas', balance: 90, currency: 'USD' })).body.currency).toBe('INR');
+    expect((await request(app).put('/api/budget/accounts/9999').send({ kind: 'bank', name: 'x', balance: 1 })).status).toBe(404);
   });
 
   it('saves the default currency for new entries, and refuses one it does not know', async () => {
@@ -498,6 +527,8 @@ describe('exchange rate service', () => {
     const t = await fx.inrRates();
     expect(t?.rates).toMatchObject({ INR: 1, USD: 94, EUR: 100, GBP: 117.5, JPY: 0.6267 });
     expect(t?.rates.AED).toBeUndefined();
+    const wide = createFxService({ fetcher: (async () => new Response(JSON.stringify({ ...body, rates: { ...body.rates, MYR: 4.7, THB: 36 } }))) as unknown as typeof fetch });
+    expect((await wide.inrRates())?.rates).toMatchObject({ MYR: 20, THB: 2.6111 });
   });
   it('has no rate when the source never answered', async () => {
     const fx = createFxService({ fetcher: (async () => new Response('nope', { status: 500 })) as unknown as typeof fetch });
