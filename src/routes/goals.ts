@@ -245,7 +245,8 @@ export function goalsRouter({ dataSource, today = localToday }: {
     // Receive and pay-off goals count what was recorded on their Budget lines, as the Goals page shows them.
     const fromBudget = goal.kind === 'receive' ? (await receiptsFor(repo, goal, today())).total
       : goal.kind === 'payoff' ? await paymentsFor(repo, goal, today()) : null;
-    const progress = computeGoalProgress(goal, await holdingsNow(repo), today(), await debtsNow(repo), fromBudget, await repo.listRewardPrograms());
+    // A paused goal that reached its target can be closed too: judge it as if it were tracked.
+    const progress = computeGoalProgress({ ...goal, enabled: true }, await holdingsNow(repo), today(), await debtsNow(repo), fromBudget, await repo.listRewardPrograms());
     if (progress.status !== 'achieved') {
       return { ok: false, status: 409, code: 'not_achieved', message: 'Only an achieved goal can be closed. Delete it instead if you no longer need it.' };
     }

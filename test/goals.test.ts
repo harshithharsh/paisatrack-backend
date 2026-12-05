@@ -164,7 +164,15 @@ describe('goals API', () => {
     const off = await request(app).patch(`/api/goals/${id}/enabled`).send({ enabled: false });
     expect(off.body.enabled).toBe(false);
     expect((await request(app).get('/api/goals')).body.goals[0].status).toBe('paused');
+    // A paused goal that reached its target can still be closed (and reopened).
+    const closedWhilePaused = await request(app).post(`/api/goals/${id}/close`);
+    expect(closedWhilePaused.status).toBe(200);
+    expect(closedWhilePaused.body.closedAmount).toBe(478375.7);
+    await request(app).post(`/api/goals/${id}/reopen`);
+    // One that hasn't reached it can't, paused or not.
+    await request(app).put(`/api/goals/${id}`).send({ ...body, targetAmount: 900000 });
     expect((await request(app).post(`/api/goals/${id}/close`)).status).toBe(409);
+    await request(app).put(`/api/goals/${id}`).send({ ...body, targetAmount: 400000 });
     expect((await request(app).patch(`/api/goals/${id}/enabled`).send({ enabled: 'no' })).status).toBe(400);
     await request(app).patch(`/api/goals/${id}/enabled`).send({ enabled: true });
 
@@ -311,7 +319,7 @@ describe('goals for money to receive', () => {
   it('counts what came in on the linked income line, month by month, and leaves coming months blank', async () => {
     const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), new MemoryRepository(), new MockSource(), { today: () => '2026-11-15' });
     const cat = (await request(app).post('/api/budget/categories').send({ name: 'Repayments', kind: 'income' })).body;
-    const line = (await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Anju', planned: 5000 })).body;
+    const line = (await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Anju', planned: 5000, fromMonth: '2026-01' })).body;
     await request(app).post('/api/budget/transactions').send({ date: '2026-11-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: { kind: 'cash', name: 'Cash' }, description: 'Anju' });
     // Earlier months don't count: the goal starts this month.
     await request(app).post('/api/budget/transactions').send({ date: '2026-10-04', amount: 5000, categoryId: cat.id, itemId: line.id, account: { kind: 'cash', name: 'Cash' }, description: 'Anju' });
