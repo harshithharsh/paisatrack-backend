@@ -5,7 +5,7 @@ import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
 import { paymentsFor, receiptsFor } from './goalReceipts.js';
-import { portfolioView } from './portfolioView.js';
+import { portfolioView, type PortfolioView } from './portfolioView.js';
 
 /** The parts of the Budget month view the brief reads. */
 interface MonthView {
@@ -19,8 +19,8 @@ const r0 = (n: number | null | undefined) => (n == null ? null : Math.round(n));
 const r1 = (n: number | null | undefined) => (n == null ? null : Math.round(n * 10) / 10);
 
 /** The whole picture in one compact object, for the dashboard brief and for Rupa's get_overview tool: totals, allocation, biggest movers, debts, goals and this month's budget. */
-export async function briefFacts(repo: UserRepository, dataSource: DataSource, budget: BudgetRouter, today: Date) {
-  const view = await portfolioView(repo, dataSource);
+export async function briefFacts(repo: UserRepository, dataSource: DataSource, budget: BudgetRouter, today: Date, shared?: PortfolioView) {
+  const view = shared ?? (await portfolioView(repo, dataSource));
   if (!view.available) return null;
   const s = view.summary;
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
@@ -40,6 +40,7 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
 
   return {
     today: iso,
+    figuresAsOf: snap?.capturedAt ?? null,
     netWorth: s.netWorth ? { value: r0(s.netWorth.value), assets: r0(s.netWorth.assets), liabilities: r0(s.netWorth.liabilities) } : null,
     allAssets: { value: r0(s.totalCurrentValue), invested: r0(s.totalInvested), gain: r0(s.totalProfitLoss), returnPct: r1(s.returnPct), holdings: s.holdingsCount },
     financialAssets: s.financial

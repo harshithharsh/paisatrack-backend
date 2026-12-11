@@ -7,6 +7,8 @@ import { OWNER_ID, type UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
 import { AttachmentError, claudeContent, geminiParts, readAttachments, withoutFileData, type ReadAttachment } from '../services/attachments.js';
 import { BRIEF_KEY, BriefError, briefFacts, storedBrief, writeBrief, type Brief } from '../services/brief.js';
+import { holdingsFacts } from '../services/holdingsFacts.js';
+import { portfolioView, type PortfolioView } from '../services/portfolioView.js';
 import { anthropicCreate, runAssistant, type CreateMessage } from '../services/assistant.js';
 import { GeminiError, runGemini, type GeminiContent } from '../services/gemini.js';
 import type { BudgetRouter } from './budget.js';
@@ -88,7 +90,15 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
       }
     };
     const textOf = (v: unknown) => (typeof v === 'string' ? v : '');
-    const overview = () => briefFacts(repo, dataSource, budget, today());
+    // One read of the portfolio per turn, shared by get_overview and get_holdings, so their figures always agree.
+    // A tool that changes something (adding an investment) clears it, so the next read is fresh.
+    let portfolio: Promise<PortfolioView> | null = null;
+    const sharedView = () => (portfolio ??= portfolioView(repo, dataSource));
+    const dataChanged = () => {
+      portfolio = null;
+    };
+    const overview = async () => briefFacts(repo, dataSource, budget, today(), await sharedView());
+    const holdings = async (assetType?: string) => holdingsFacts(repo, dataSource, assetType, await sharedView());
 
     if (settings.provider === 'gemini') {
       const parsed = geminiChat.safeParse(req.body);
@@ -105,7 +115,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
       }
       try {
         const result = await runGemini({
-          fetchFn: geminiFetch, apiKey: settings.gemini.apiKey, model: settings.gemini.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices,
+          fetchFn: geminiFetch, apiKey: settings.gemini.apiKey, model: settings.gemini.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices, holdings, dataChanged,
         });
         res.locals.logged = { changes: result.changes.length };
         return res.json({ provider: 'gemini', ...result, messages: withoutFileData(result.messages) });
@@ -131,7 +141,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
 
     try {
       const result = await runAssistant({
-        create: createClient(settings.apiKey), model: settings.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices,
+        create: createClient(settings.apiKey), model: settings.model, notes: settings.notes, repo, budget, history, today: today(), overview, goals, prices, holdings, dataChanged,
       });
       res.locals.logged = { changes: result.changes.length };
       res.json({ provider: 'anthropic', ...result, messages: withoutFileData(result.messages) });

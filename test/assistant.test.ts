@@ -221,6 +221,55 @@ describe('assistant chat', () => {
     expect(b.transfers).toEqual([]);
   });
 
+  it('reads every holding, synced and hand-added, and can narrow them to one asset type', async () => {
+    const holder: { create?: CreateMessage } = {};
+    const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    await request(app).post('/api/sync/refresh');
+    await request(app).post('/api/investments/manual').send({ name: 'PPF', assetType: 'PPF', currentValue: 250000, investedAmount: 200000 });
+    const fake = scripted([
+      { stop: 'tool_use', content: [tool('a', 'get_holdings', {}), tool('b', 'get_holdings', { asset_type: 'ppf' })] },
+      { stop: 'end_turn', content: [text('Here is your portfolio.')] },
+    ]);
+    holder.create = fake.create;
+    await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'what do I hold?' }] });
+    const results = fake.calls[1].messages.at(-1)!.content as { tool_use_id: string; is_error?: boolean; content: string }[];
+    const all = JSON.parse(results[0].content);
+    expect(results[0].is_error ?? false).toBe(false);
+    expect(all.holdings.length).toBeGreaterThan(1);
+    expect(all.holdings.map((h: { name: string }) => h.name)).toContain('PPF');
+    expect(all.holdings.find((h: { name: string }) => h.name === 'PPF')).toMatchObject({ source: 'manual', invested: 200000, current: 250000, gain: 50000 });
+    expect(all.totals.holdings).toBe(all.holdings.length);
+    // Largest first.
+    const values = all.holdings.map((h: { current: number | null }) => h.current ?? 0);
+    expect([...values].sort((x: number, y: number) => y - x)).toEqual(values);
+    const ppf = JSON.parse(results[1].content);
+    expect(ppf).toMatchObject({ filter: 'ppf', matching: 1 });
+    expect(ppf.holdings.map((h: { name: string }) => h.name)).toEqual(['PPF']);
+  });
+
+  it('gives get_overview and get_holdings the same figures in one turn, and fresh ones after a change', async () => {
+    const holder: { create?: CreateMessage } = {};
+    const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    await request(app).post('/api/sync/refresh');
+    const fake = scripted([
+      { stop: 'tool_use', content: [tool('a', 'get_overview', {}), tool('b', 'get_holdings', {})] },
+      { stop: 'tool_use', content: [tool('c', 'add_investment', { name: 'Fresh PPF', asset_type: 'PPF', current_value: 100000 }), tool('d', 'get_holdings', { asset_type: 'ppf' })] },
+      { stop: 'end_turn', content: [text('Done.')] },
+    ]);
+    holder.create = fake.create;
+    await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'compare' }] });
+    const first = fake.calls[1].messages.at(-1)!.content as { content: string }[];
+    const overview = JSON.parse(first[0].content);
+    const holdings = JSON.parse(first[1].content);
+    // Same read: the overview's allocation and the holdings' split are identical, as is the date.
+    expect(overview.allocation.map((a: { type: string; value: number }) => [a.type, a.value]))
+      .toEqual(holdings.byAssetType.slice(0, overview.allocation.length).map((a: { type: string; value: number }) => [a.type, a.value]));
+    expect(overview.figuresAsOf).toBe(holdings.figuresAsOf);
+    // After Rupa adds an investment, the next read sees it.
+    const second = fake.calls[2].messages.at(-1)!.content as { content: string }[];
+    expect(JSON.parse(second[1].content).holdings.map((h: { name: string }) => h.name)).toContain('Fresh PPF');
+  });
+
   it('says plainly when the key is rejected, and rejects a conversation that does not end with you', async () => {
     const create: CreateMessage = async () => { throw new Anthropic.AuthenticationError(401, {}, 'invalid x-api-key', new Headers()); };
     const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create });

@@ -111,8 +111,10 @@ type Candidate = { content?: GeminiContent; finishReason?: string };
 type GenerateResponse = { candidates?: Candidate[]; promptFeedback?: { blockReason?: string } };
 
 /** One user turn with Gemini: same tools, same rules and same Undo records as the Claude assistant. */
-export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, budget, history, today = new Date(), overview, goals, prices }: {
+export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, budget, history, today = new Date(), overview, goals, prices, holdings, dataChanged }: {
   overview?: () => Promise<unknown>;
+  holdings?: (assetType?: string) => Promise<unknown>;
+  dataChanged?: () => void;
   goals?: GoalWriter;
   prices?: PriceService;
   fetchFn?: Fetch;
@@ -126,7 +128,7 @@ export async function runGemini({ fetchFn = fetch, apiKey, model, notes, repo, b
 }): Promise<{ messages: GeminiContent[]; reply: string; changes: AssistantChange[] }> {
   const contents = [...history];
   const changes: AssistantChange[] = [];
-  const run = toolbox(repo, budget, changes, overview, goals, prices);
+  const run = toolbox(repo, budget, changes, overview, goals, prices, holdings, dataChanged);
   const systemInstruction = { parts: [{ text: `${SYSTEM}\n\n${contextNote(today, notes)}` }] };
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
