@@ -103,7 +103,8 @@ describe('Rupa closes goals', () => {
 
   it('closes a money-to-receive goal once the money has come in on its Budget line', async () => {
     const s = setup();
-    await s.repo.replaceBudgetPlan({ categories: [{ name: 'Repayments', kind: 'income', items: [{ name: 'Ravi', planned: 0, note: null }] }] });
+    const repayments = await s.repo.createBudgetCategory({ name: 'Repayments', kind: 'income' });
+    await s.repo.createBudgetItem(repayments.id, { name: 'Ravi', planned: 0, note: null }, null);
     const { categories, items } = await s.repo.getBudgetPlan();
     const made = await callTool(s.run, 'add_goal', { name: 'Ravi pays back', kind: 'receive', target_amount: 10000, target_date: '2027-03-31', budget_line_ids: [items[0].id] });
     expect(made.isError, String(made.result)).toBe(false);

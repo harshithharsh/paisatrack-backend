@@ -6,7 +6,7 @@ import type { Goal, GoalBaseline, GoalInput } from '../domain/goals.js';
 import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../domain/manual.js';
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type {
-  AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint, BudgetItemSchedule, PlanChange, BudgetTransfer, BudgetTransferInput,
+  AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint, BudgetItemSchedule, PlanChange, BudgetTransfer, BudgetTransferInput,
 } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 import { OWNER_ID } from './types.js';
@@ -590,46 +590,6 @@ class PgUserRepository implements UserRepository {
       this.pool.query('SELECT * FROM budget_items WHERE user_id = $1 ORDER BY position, id', [this.uid]),
     ]);
     return { categories: c.rows as BudgetCategory[], items: it.rows.map(toBudgetItem) };
-  }
-
-  async replaceBudgetPlan(plan: BudgetPlanInput): Promise<PlanImportResult> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const keepItemIds: number[] = [];
-      const keepCatIds: number[] = [];
-      let kept = 0;
-      let items = 0;
-      for (const [ci, cat] of plan.categories.entries()) {
-        const { rows } = await client.query(
-          `INSERT INTO budget_categories (name, kind, position, user_id) VALUES ($1, $2, $3, $4)
-           ON CONFLICT (user_id, name) DO UPDATE SET kind = EXCLUDED.kind, position = EXCLUDED.position RETURNING id`,
-          [cat.name, cat.kind, ci, this.uid],
-        );
-        const catId = rows[0].id as number;
-        keepCatIds.push(catId);
-        for (const [ii, item] of cat.items.entries()) {
-          const res = await client.query(
-            `INSERT INTO budget_items (category_id, name, planned, note, position, user_id) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (category_id, name) DO UPDATE SET planned = EXCLUDED.planned, note = EXCLUDED.note, position = EXCLUDED.position
-             RETURNING id, (xmax <> 0) AS existed`,
-            [catId, item.name, item.planned, item.note, ii, this.uid],
-          );
-          keepItemIds.push(res.rows[0].id);
-          if (res.rows[0].existed) kept++;
-          items++;
-        }
-      }
-      // Only categories in the file lose lines that are no longer in it; categories added in the app stay as they are.
-      const removed = await client.query('DELETE FROM budget_items WHERE user_id = $3 AND category_id = ANY($1) AND NOT (id = ANY($2))', [keepCatIds, keepItemIds, this.uid]);
-      await client.query('COMMIT');
-      return { categories: plan.categories.length, items, kept, removed: removed.rowCount ?? 0 };
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
   }
 
   async createBudgetCategory(input: { name: string; kind: BudgetKind }) {

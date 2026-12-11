@@ -1,8 +1,6 @@
-import ExcelJS from 'exceljs';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
-import { BudgetParseError, parseBudgetWorkbook } from '../src/budget/parseExcel.js';
 import { loadConfig } from '../src/config.js';
 import { activeIn, endFrom, planFrom, plannedIn, prevMonth, savingsForMonth, type BudgetItemSchedule } from '../src/domain/budget.js';
 import type { Holding } from '../src/domain/types.js';
@@ -12,46 +10,19 @@ import { UpstoxClient } from '../src/upstox/client.js';
 import { createFxService } from '../src/services/fx.js';
 
 /** A workbook laid out like Salary_Budget.xlsx (invented amounts), including formulas and side columns. */
-async function sampleWorkbook(opts: { dropFuel?: boolean } = {}) {
-  const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('Monthly Budget');
-  ws.getCell('A1').value = 'Monthly Salary Budget';
-  ws.addRow([]);
-  ws.getRow(4).values = ['INCOME', 'Monthly (₹)', 'Notes', null, 'Category', 'Monthly (₹)', '% of income'];
-  ws.getRow(5).values = ['Salary (in hand)', 100000, 'From you', null, '1. Savings', { formula: 'B13', result: 15000 }];
-  ws.getRow(6).values = ['Rental income', 20000];
-  ws.getRow(7).values = ['Total income', { formula: 'SUM(B5:B6)', result: 120000 }];
-  ws.getRow(10).values = ['1. Savings & Investments', 'Monthly (₹)', 'Notes'];
-  ws.getRow(11).values = ['MF – Equity fund', 10000];
-  ws.getRow(12).values = ['Star Health (₹4,500/yr)', { formula: '4500/12', result: 375 }, 'Yearly ÷ 12'];
-  ws.getRow(13).values = ['Subtotal', { formula: 'SUM(B11:B12)', result: 10375 }, { formula: 'B13/B7', result: 0.08 }];
-  ws.getRow(15).values = ['9. Daily Living (variable)', 'Monthly (₹)', 'Notes'];
-  ws.getRow(16).values = ['Groceries & household', 2000];
-  if (!opts.dropFuel) ws.getRow(17).values = ['Fuel / transport', 13000];
-  ws.getRow(18).values = ['Subtotal', { formula: 'SUM(B16:B17)', result: 15000 }];
-  return Buffer.from(await wb.xlsx.writeBuffer());
-}
-
-describe('parseBudgetWorkbook', () => {
-  it('reads income and categories, uses formula results, skips subtotals and side columns', async () => {
-    const plan = await parseBudgetWorkbook(await sampleWorkbook());
-    expect(plan.categories.map((c) => [c.name, c.kind, c.items.length])).toEqual([
-      ['Salary (in hand)', 'income', 1],
-      ['Rental income', 'income', 1],
-      ['Savings & Investments', 'expense', 2],
-      ['Daily Living (variable)', 'expense', 2],
-    ]);
-    expect(plan.categories[2].items[1]).toEqual({ name: 'Star Health (₹4,500/yr)', planned: 375, note: 'Yearly ÷ 12' });
-    expect(plan.categories[0].items[0]).toEqual({ name: 'Salary (in hand)', planned: 100000, note: 'From you' });
-  });
-
-  it('rejects files that are not a budget', async () => {
-    await expect(parseBudgetWorkbook(Buffer.from('not excel'))).rejects.toBeInstanceOf(BudgetParseError);
-    const wb = new ExcelJS.Workbook();
-    wb.addWorksheet('x').addRow(['hello', 1]);
-    await expect(parseBudgetWorkbook(Buffer.from(await wb.xlsx.writeBuffer()))).rejects.toThrow(/No budget categories/);
-  });
-});
+/** The sample budget the tests start from: two income lines and two expense categories with two lines each. */
+const SAMPLE_PLAN: { name: string; kind: 'income' | 'expense'; items: { name: string; planned: number; note: string | null }[] }[] = [
+  { name: 'Salary (in hand)', kind: 'income', items: [{ name: 'Salary (in hand)', planned: 100000, note: 'From you' }] },
+  { name: 'Rental income', kind: 'income', items: [{ name: 'Rental income', planned: 20000, note: null }] },
+  { name: 'Savings & Investments', kind: 'expense', items: [
+    { name: 'MF – Equity fund', planned: 10000, note: null },
+    { name: 'Star Health (₹4,500/yr)', planned: 375, note: 'Yearly ÷ 12' },
+  ] },
+  { name: 'Daily Living (variable)', kind: 'expense', items: [
+    { name: 'Groceries & household', planned: 2000, note: null },
+    { name: 'Fuel / transport', planned: 13000, note: null },
+  ] },
+];
 
 describe('savingsForMonth', () => {
   const p = (at: string, ...b: number[]) => ({ capturedAt: at, accounts: b.map((balance, i) => ({ name: `Bank ${i}`, balance })) });
@@ -73,8 +44,13 @@ const setup = () => {
   const { app } = createApp(loadConfig({ INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv), repo, new MockSource(), { upstox: new UpstoxClient(undefined), fx });
   return { app, repo };
 };
-const importFile = async (app: Parameters<typeof request>[0], buf: Buffer) =>
-  request(app).post('/api/budget/import').send({ file: buf.toString('base64') });
+/** Sets up SAMPLE_PLAN through the API, as a person would: categories, then their lines. */
+const seedSample = async (app: Parameters<typeof request>[0]) => {
+  for (const c of SAMPLE_PLAN) {
+    const cat = (await request(app).post('/api/budget/categories').send({ name: c.name, kind: c.kind })).body;
+    for (const i of c.items) await request(app).post('/api/budget/items').send({ categoryId: cat.id, ...i, fromMonth: '2020-01' });
+  }
+};
 
 type Line = { id: number; categoryId: number; name: string; actual: number; count: number };
 type Cat = { id: number; name: string; items: Line[]; actual: number; count: number; unassigned: number };
@@ -82,10 +58,9 @@ const catNamed = (b: { categories: Cat[] }, name: string) => b.categories.find((
 const lineNamed = (b: { categories: Cat[] }, name: string) => b.categories.flatMap((c) => c.items).find((i) => i.name === name)!;
 
 describe('budget API', () => {
-  it('imports the plan and adds transactions up per line, category and month', async () => {
+  it('adds transactions up per line, category and month', async () => {
     const { app } = setup();
-    const imp = await importFile(app, await sampleWorkbook());
-    expect(imp.body).toMatchObject({ ok: true, categories: 4, items: 6, kept: 0, removed: 0 });
+    await seedSample(app);
 
     let b = (await request(app).get('/api/budget?month=2026-10')).body;
     expect(b.totals).toMatchObject({ plannedIncome: 120000, plannedExpense: 25375, unallocated: 94625, actualIncome: 0, actualExpense: 0, transactions: 0 });
@@ -124,7 +99,7 @@ describe('budget API', () => {
 
   it('validates transactions', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const b = (await request(app).get('/api/budget')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const salary = lineNamed(b, 'Salary (in hand)');
@@ -142,39 +117,9 @@ describe('budget API', () => {
     expect((await request(app).put('/api/budget/transactions/999').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-03', amount: 10, categoryId: living.id })).status).toBe(404);
   });
 
-  it('re-import keeps transactions: removed lines fall back to their category', async () => {
-    const { app } = setup();
-    await importFile(app, await sampleWorkbook());
-    const b = (await request(app).get('/api/budget?month=2026-10')).body;
-    const living = catNamed(b, 'Daily Living (variable)');
-    for (const name of ['Groceries & household', 'Fuel / transport']) {
-      await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-05', amount: 500, categoryId: living.id, itemId: lineNamed(b, name).id });
-    }
-
-    const again = await importFile(app, await sampleWorkbook({ dropFuel: true }));
-    expect(again.body).toMatchObject({ items: 5, kept: 5, removed: 1 });
-    const after = (await request(app).get('/api/budget?month=2026-10')).body;
-    expect(lineNamed(after, 'Groceries & household').actual).toBe(500);
-    expect(lineNamed(after, 'Fuel / transport')).toBeUndefined();
-    expect(catNamed(after, 'Daily Living (variable)')).toMatchObject({ actual: 1000, unassigned: 500 });
-  });
-
-  it('re-import keeps categories added in the app, with their lines and transactions', async () => {
-    const { app } = setup();
-    await importFile(app, await sampleWorkbook());
-    const mine = (await request(app).post('/api/budget/categories').send({ name: 'Stock photography', kind: 'income' })).body;
-    const line = (await request(app).post('/api/budget/items').send({ categoryId: mine.id, name: 'Stock photography', planned: 0, fromMonth: '2026-01' })).body;
-    await request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-09', amount: 2100, categoryId: mine.id, itemId: line.id });
-
-    expect((await importFile(app, await sampleWorkbook())).body).toMatchObject({ categories: 4, removed: 0 });
-    const b = (await request(app).get('/api/budget?month=2026-10')).body;
-    expect(catNamed(b, 'Stock photography')).toMatchObject({ actual: 2100, unassigned: 0 });
-    expect(lineNamed(b, 'Stock photography')).toMatchObject({ actual: 2100 });
-  });
-
   it('adds, renames and deletes categories', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const created = await request(app).post('/api/budget/categories').send({ name: 'Pets', kind: 'expense' });
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ name: 'Pets', kind: 'expense', position: 4 });
@@ -199,7 +144,7 @@ describe('budget API', () => {
 
   it('adds up a line\'s transactions per month for its history', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const b = (await request(app).get('/api/budget')).body;
     const salary = lineNamed(b, 'Salary (in hand)');
     const add = (date: string, amount: number) =>
@@ -215,7 +160,7 @@ describe('budget API', () => {
 
   it('records dollar transactions in rupees, keeping the dollar amount and rate', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const b = (await request(app).get('/api/budget')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const post = (body: object) => request(app).post('/api/budget/transactions').send({ account: { kind: 'cash', name: 'Cash' }, date: '2026-10-09', categoryId: living.id, ...body });
@@ -245,7 +190,7 @@ describe('budget API', () => {
 
   it('records euros and other major currencies at their rate, and keeps a euro account in euros', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const cat = (await request(app).get('/api/budget?month=2026-10')).body.categories[2];
     const eur = await request(app).post('/api/budget/transactions').send({
       date: '2026-10-05', currency: 'EUR', foreignAmount: 20, fxRate: 100.5, categoryId: cat.id, account: { kind: 'wallet', name: 'Revolut EUR' },
@@ -263,7 +208,7 @@ describe('budget API', () => {
 
   it('accepts any world currency, and saves the currency the app shows amounts in', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const cat = (await request(app).get('/api/budget?month=2026-10')).body.categories[2];
     const myr = await request(app).post('/api/budget/transactions').send({
       date: '2026-10-05', currency: 'myr', foreignAmount: 50, fxRate: 20, categoryId: cat.id, account: { kind: 'cash', name: 'Cash' },
@@ -300,7 +245,7 @@ describe('budget API', () => {
 
   it('adds, edits and deletes plan lines, and validates input', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const cat = (await request(app).get('/api/budget')).body.categories[2];
     const created = await request(app).post('/api/budget/items').send({ categoryId: cat.id, name: 'Eating out', planned: 2000, note: null });
     expect(created.status).toBe(201);
@@ -308,9 +253,6 @@ describe('budget API', () => {
     expect((await request(app).delete(`/api/budget/items/${created.body.id}`)).status).toBe(204);
     expect((await request(app).post('/api/budget/items').send({ categoryId: 999, name: 'x', planned: 1 })).status).toBe(404);
     expect((await request(app).get('/api/budget?month=oct')).status).toBe(400);
-    const bad = await request(app).post('/api/budget/import').send({ file: Buffer.from('nope').toString('base64') });
-    expect(bad.status).toBe(400);
-    expect(bad.body.error.message).toMatch(/could not be read/);
   });
 
   it('lists INDmoney bank balances and credit cards, plus manual cards, as accounts', async () => {
@@ -350,7 +292,7 @@ describe('budget API', () => {
 
   it('keeps your own balances, renames carry to transactions, and syncs never change the list', async () => {
     const { app, repo } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     let b = (await request(app).get('/api/budget?month=2026-10')).body;
     const cash = b.accounts.find((a: { name: string }) => a.name === 'Cash');
     const living = catNamed(b, 'Daily Living (variable)');
@@ -394,7 +336,7 @@ describe('balances that follow your transactions', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-14T09:00:00Z'));
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     let b = (await request(app).get('/api/budget?month=2026-11')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const salary = { id: lineNamed(b, 'Salary (in hand)').categoryId };
@@ -442,7 +384,7 @@ describe('transfers between your own accounts', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-14T09:00:00Z'));
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank', balance: 50000 });
     await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Atlas', balance: 12000 });
     const before = (await request(app).get('/api/budget?month=2026-11')).body;
@@ -474,7 +416,7 @@ describe('transfers between your own accounts', () => {
 
   it('lists everything recorded on one account, every month, as money in or out of it', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const b = (await request(app).get('/api/budget?month=2026-10')).body;
     const living = catNamed(b, 'Daily Living (variable)');
     const salary = lineNamed(b, 'Salary (in hand)');
@@ -542,7 +484,7 @@ describe('cash flow', () => {
     vi.setSystemTime(new Date('2026-11-14T09:00:00Z'));
     try {
       const { app } = setup();
-      await importFile(app, await sampleWorkbook());
+      await seedSample(app);
       const b = (await request(app).get('/api/budget?month=2026-11')).body;
       const living = catNamed(b, 'Daily Living (variable)');
       const salary = { id: lineNamed(b, 'Salary (in hand)').categoryId };
@@ -590,7 +532,7 @@ describe('a plan that changes from a month onwards', () => {
 
   it('changes, adds and removes lines from a month without touching earlier months', async () => {
     const { app } = setup();
-    await importFile(app, await sampleWorkbook());
+    await seedSample(app);
     const month = async (m: string) => (await request(app).get(`/api/budget?month=${m}`)).body;
     const fuel = lineNamed(await month('2026-12'), 'Fuel / transport');
 

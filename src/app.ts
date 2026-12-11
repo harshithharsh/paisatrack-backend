@@ -68,7 +68,6 @@ export function createApp(
   // Only requests addressed to this computer (blocks DNS-rebinding from other web pages).
   app.use(hostCheck([config.FRONTEND_URL, config.BACKEND_URL]));
   app.use(cors({ origin: config.FRONTEND_URL }));
-  app.use('/api/budget/import', express.json({ limit: '5mb' }));
   // A long chat carries its whole history (with Claude's thinking blocks) on every message.
   // Chat messages can carry attached files (up to 8 MB, which is about 11 MB once encoded).
   app.use('/api/assistant', express.json({ limit: '14mb' }));

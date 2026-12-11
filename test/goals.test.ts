@@ -271,7 +271,8 @@ describe('pay-off goals API', () => {
     const { app, repo } = setup();
     const loan = await repo.forUser(1).createManualLiability({ name: 'Car loan', kind: 'loan', lender: null, amount: 120000, dueDate: null });
     const other = await repo.forUser(1).createManualLiability({ name: 'Watch', kind: 'other', lender: null, amount: 30000, dueDate: null });
-    await repo.forUser(1).replaceBudgetPlan({ categories: [{ name: 'Debt Repayment / EMI', kind: 'expense', items: [{ name: 'Car EMI', planned: 10000, note: null }] }] });
+    const emi = await repo.forUser(1).createBudgetCategory({ name: 'Debt Repayment / EMI', kind: 'expense' });
+    await repo.forUser(1).createBudgetItem(emi.id, { name: 'Car EMI', planned: 10000, note: null }, null);
     const { items, categories } = await repo.forUser(1).getBudgetPlan();
     await repo.forUser(1).createBudgetTransaction({
       date: new Date().toLocaleDateString('en-CA'), amount: 10000, categoryId: categories[0].id, itemId: items[0].id, account: null, description: null,

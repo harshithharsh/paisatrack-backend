@@ -3,7 +3,7 @@ import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../do
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { RewardEntryInput, RewardProgram, RewardProgramInput } from '../domain/rewards.js';
 import type {
-  BudgetAccountInput, BudgetCategory, BudgetItem, BudgetKind, StoredBudgetAccount, BudgetItemInput, BudgetItemSchedule, BudgetPlanInput, BudgetTransfer, BudgetTransferInput, BudgetTransaction, BudgetTransactionInput, PlanImportResult, SavingsPoint,
+  BudgetAccountInput, BudgetCategory, BudgetItem, BudgetKind, StoredBudgetAccount, BudgetItemInput, BudgetItemSchedule, BudgetTransfer, BudgetTransferInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint,
 } from '../domain/budget.js';
 import type { AllocationSlice, DataSource, Holding, LiabilitiesReport, NormalizationReport, PortfolioSummary } from '../domain/types.js';
 
@@ -151,11 +151,6 @@ export interface UserRepository {
   deleteManualLiability(id: number): Promise<boolean>;
 
   getBudgetPlan(): Promise<{ categories: BudgetCategory[]; items: BudgetItem[] }>;
-  /**
-   * Upsert categories and lines by name. In the categories the plan names, lines missing from it are
-   * removed and their transactions stay in the category. Categories the plan doesn't name are kept.
-   */
-  replaceBudgetPlan(plan: BudgetPlanInput): Promise<PlanImportResult>;
   /** Adds a category at the end. Throws on a duplicate name. */
   createBudgetCategory(input: { name: string; kind: BudgetKind }): Promise<BudgetCategory>;
   /** Throws on a duplicate name. */

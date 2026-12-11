@@ -85,20 +85,6 @@ export function endFrom(s: BudgetItemSchedule, from: string): BudgetItemSchedule
   return { ...s, untilMonth: prevMonth(from), changes: s.changes.filter((c) => c.from < from) };
 }
 
-/** A whole plan, as read from a spreadsheet: categories in order, each with its line items. */
-export interface BudgetPlanInput {
-  categories: { name: string; kind: BudgetKind; items: BudgetItemInput[] }[];
-}
-
-export interface PlanImportResult {
-  categories: number;
-  items: number;
-  /** Lines that already existed (matched by category + name), so their actuals were kept. */
-  kept: number;
-  /** Lines no longer in the file; they and their actuals were removed. */
-  removed: number;
-}
-
 /** wallet: money held on a platform before it reaches a bank (e.g. Shutterstock earnings). */
 export type AccountKind = 'bank' | 'credit_card' | 'cash' | 'wallet' | 'other';
 

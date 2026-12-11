@@ -4,7 +4,7 @@ import type { ManualInvestment, ManualInvestmentInput, ManualPrice } from '../do
 import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiabilities.js';
 import type { BudgetAccountInput, StoredBudgetAccount, BudgetItemSchedule, BudgetTransfer, BudgetTransferInput } from '../domain/budget.js';
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
-import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetPlanInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
+import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
 import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 import { OWNER_ID } from './types.js';
 
@@ -269,33 +269,6 @@ export class MemoryUserRepository implements UserRepository {
   }
   async getBudgetPlan() {
     return { categories: this.budgetCategories.map((c) => ({ ...c })), items: this.budgetItems.map((i) => ({ ...i, changes: [...i.changes] })) };
-  }
-  async replaceBudgetPlan(plan: BudgetPlanInput) {
-    const keepItems = new Set<number>();
-    const keepCats = new Set<number>();
-    let kept = 0;
-    let items = 0;
-    plan.categories.forEach((cat, ci) => {
-      let c = this.budgetCategories.find((x) => x.name === cat.name);
-      if (!c) this.budgetCategories.push((c = { id: this.ids.take('category'), name: cat.name, kind: cat.kind, position: ci }));
-      Object.assign(c, { kind: cat.kind, position: ci });
-      keepCats.add(c.id);
-      cat.items.forEach((it, ii) => {
-        let item = this.budgetItems.find((x) => x.categoryId === c!.id && x.name === it.name);
-        if (item) kept++;
-        else this.budgetItems.push((item = { id: this.ids.take('item'), categoryId: c!.id, name: it.name, planned: 0, note: null, position: ii, fromMonth: null, untilMonth: null, changes: [] }));
-        Object.assign(item, { planned: it.planned, note: it.note, position: ii });
-        keepItems.add(item.id);
-        items++;
-      });
-    });
-    // Only categories in the file lose lines that are no longer in it; categories added in the app stay as they are.
-    const gone = (x: BudgetItem) => keepCats.has(x.categoryId) && !keepItems.has(x.id);
-    const goneIds = new Set(this.budgetItems.filter(gone).map((x) => x.id));
-    this.budgetItems = this.budgetItems.filter((x) => !gone(x));
-    this.budgetTransactions = this.budgetTransactions.map((t) => (t.itemId !== null && goneIds.has(t.itemId) ? { ...t, itemId: null } : t));
-    const removed = goneIds.size;
-    return { categories: plan.categories.length, items, kept, removed };
   }
   async createBudgetCategory(input: { name: string; kind: BudgetKind }) {
     if (this.budgetCategories.some((c) => c.name === input.name)) throw new Error('duplicate key value violates unique constraint');

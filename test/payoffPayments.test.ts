@@ -13,9 +13,9 @@ async function setup(debtAmount = 92000) {
   const repo = new MemoryRepository().forUser(1);
   const goals = goalsRouter({ dataSource: 'mock', today: () => TODAY }).writer;
   const debt = await repo.createManualLiability({ name: 'Gold Loan', kind: 'loan', lender: null, amount: debtAmount, dueDate: null });
-  await repo.replaceBudgetPlan({ categories: [{ name: 'Debt Repayment / EMI', kind: 'expense', items: [
-    { name: 'Gold loan', planned: 92000, note: null }, { name: 'Other EMI', planned: 5000, note: null },
-  ] }] });
+  const emi = await repo.createBudgetCategory({ name: 'Debt Repayment / EMI', kind: 'expense' });
+  await repo.createBudgetItem(emi.id, { name: 'Gold loan', planned: 92000, note: null }, null);
+  await repo.createBudgetItem(emi.id, { name: 'Other EMI', planned: 5000, note: null }, null);
   const { categories, items } = await repo.getBudgetPlan();
   const pay = (date: string, amount: number, line = items[0].id) => repo.createBudgetTransaction({
     date, amount, categoryId: categories[0].id, itemId: line, account: { kind: 'bank', name: 'SBI' },

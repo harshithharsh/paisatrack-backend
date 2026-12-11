@@ -1,6 +1,5 @@
-import express, { Router, type Request, type Response } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { BudgetParseError, parseBudgetWorkbook } from '../budget/parseExcel.js';
 import {
   activeIn, CURRENCIES, endFrom, isCurrency, monthOf, planFrom, plannedIn, savingsForMonth,
   type AccountKind, type BudgetItem, type BudgetItemSchedule, type BudgetTransaction, type BudgetTransfer, type Currency, type InrRates, type StoredBudgetAccount,
@@ -668,20 +667,6 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     if (!from.success) return bad(res, from.error);
     if (!id || !(await changeBudgetLine(repo, id, { remove: true, from: from.data }))) return notFound(res);
     res.status(204).end();
-  }));
-
-  // The spreadsheet arrives base64-encoded in JSON, so this route allows a larger body.
-  r.post('/import', express.json({ limit: '5mb' }), wrap(async (req, res, repo) => {
-    const parsed = z.object({ file: z.string().min(1, 'No file was sent') }).safeParse(req.body);
-    if (!parsed.success) return bad(res, parsed.error);
-    try {
-      const plan = await parseBudgetWorkbook(Buffer.from(parsed.data.file, 'base64'));
-      const result = await repo.replaceBudgetPlan(plan);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      if (err instanceof BudgetParseError) return res.status(400).json({ error: { code: 'unreadable', message: err.message } });
-      throw err;
-    }
   }));
 
   return Object.assign(r, { view });
