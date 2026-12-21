@@ -78,13 +78,15 @@ async function fill(u: Agent, tag: string) {
   const liability = ok(await u.post('/liabilities/manual', { name: `${tag} car loan`, kind: 'loan', lender: null, amount: 200000, dueDate: null }));
   const goal = ok(await u.post('/goals', { name: `${tag} house`, kind: 'save', targetAmount: 900000, targetDate: '2030-01-01', assetTypes: ['Gold'] }));
   const reward = ok(await u.post('/rewards', { name: 'Airline miles', points: 1200, value: 600, expiresOn: null }));
-  return { tag, category, item, account, txn, investment, liability, goal, reward };
+  // Recurring payments are kept per person (their ids are numbered per person too, so there is no one else's to guess).
+  const recurring = ok(await u.post('/recurring', { direction: 'out', name: `${tag} rent`, amount: 25000, day: 5 }));
+  return { tag, category, item, account, txn, investment, liability, goal, reward, recurring };
 }
 
 /** Everything a person can read back, as one string. */
 async function everything(u: Agent) {
   const paths = [
-    `/budget?month=${MONTH}`, '/budget/cashflow', '/goals', '/investments/manual', '/liabilities/manual', '/rewards',
+    `/budget?month=${MONTH}`, '/budget/cashflow', '/goals', '/investments/manual', '/liabilities/manual', '/rewards', '/recurring',
     '/dashboard/summary', '/portfolio/holdings', '/portfolio/allocation', '/portfolio/liabilities', '/portfolio/performance',
     '/portfolio/hidden', '/settings/assistant', '/assistant/brief',
   ];
@@ -151,6 +153,7 @@ describe.each(backends)('two users, $name', ({ make }) => {
       expect((await u.get('/investments/manual')).body.investments.map((x: { id: number }) => x.id)).toEqual([own.investment.id]);
       expect((await u.get('/liabilities/manual')).body.liabilities.map((x: { id: number }) => x.id)).toEqual([own.liability.id]);
       expect((await u.get('/rewards')).body.programs.map((x: { id: number }) => x.id)).toEqual([own.reward.id]);
+      expect((await u.get('/recurring')).body.items.map((x: { name: string }) => x.name)).toEqual([`${own.tag} rent`]);
     }
   });
 
