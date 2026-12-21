@@ -7,6 +7,8 @@ import type { UserRepository } from '../repositories/types.js';
 import type { BudgetRouter } from '../routes/budget.js';
 import { paymentsFor, receiptsFor } from './goalReceipts.js';
 import { portfolioView, type PortfolioView } from './portfolioView.js';
+import { strengthScore } from '../domain/strength.js';
+import { strengthInputs } from '../routes/strength.js';
 
 /** The parts of the Budget month view the brief reads. */
 interface MonthView {
@@ -25,10 +27,11 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
   if (!view.available) return null;
   const s = view.summary;
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-  const [snap, manualDebts, goals, month, programs] = await Promise.all([
+  const [snap, manualDebts, goals, month, programs, strength] = await Promise.all([
     repo.latestSnapshot(dataSource).then((s) => editedSnapshot(repo, s)), countedManualLiabilities(repo), repo.listGoals(),
     budget.view(repo, monthOf(today)) as Promise<unknown> as Promise<MonthView>,
     repo.listRewardPrograms(),
+    strengthInputs(repo, dataSource, iso).then(strengthScore).catch(() => null),
   ]);
   const received = await Promise.all(goals.map(async (g) => (
     g.kind === 'receive' ? (await receiptsFor(repo, g, iso)).total : g.kind === 'payoff' ? paymentsFor(repo, g, iso) : null)));
@@ -60,6 +63,11 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
         name: g.name, kind: g.kind, target: r0(g.targetAmount), targetDate: g.targetDate, status: g.status,
         progressPct: r1(g.progressPct), expectedPctByNow: r1(g.expectedPct), neededPerMonth: r0(g.monthlyNeeded),
       })),
+    // PaisaTrack's 0–100 Strength Score and its seven parts (shown beside the brief on the dashboard).
+    strengthScore: strength?.score == null ? null : {
+      score: strength.score, band: strength.band,
+      parts: strength.parts.filter((p) => p.points !== null).map((p) => ({ part: p.label, points: p.points, outOf: p.weight, measured: p.value })),
+    },
     budgetThisMonth: month.hasPlan
       ? {
           month: month.month,

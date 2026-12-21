@@ -21,6 +21,8 @@ export interface RecurringItem {
   amount: number;
   /** Day of the month it is due (1–31; short months use their last day). */
   day: number;
+  /** The month it was added, YYYY-MM (missing on ones added before this was kept). */
+  since?: string;
   payments: RecurringPayment[];
 }
 

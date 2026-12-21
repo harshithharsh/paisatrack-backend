@@ -13,6 +13,7 @@ import { UpstoxClient } from './upstox/client.js';
 import { manualInvestmentsRouter } from './routes/manualInvestments.js';
 import { manualLiabilitiesRouter } from './routes/manualLiabilities.js';
 import { recurringRouter } from './routes/recurring.js';
+import { strengthRouter } from './routes/strength.js';
 import { rewardsRouter } from './routes/rewards.js';
 import { budgetRouter } from './routes/budget.js';
 import { assistantRouter } from './routes/assistant.js';
@@ -91,8 +92,10 @@ export function createApp(
   app.use('/api/liabilities/manual', manualLiabilitiesRouter());
   app.use('/api/rewards', rewardsRouter(options.today));
   app.use('/api/recurring', recurringRouter(options.today));
-  const budget = budgetRouter({ dataSource: source.dataSource, fx: options.fx ?? createFxService() });
+  const fx = options.fx ?? createFxService();
+  const budget = budgetRouter({ dataSource: source.dataSource, fx });
   app.use('/api/budget', budget);
+  app.use('/api/strength', strengthRouter({ dataSource: source.dataSource, fx, today: options.today }));
   // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
   let box: SecretBox | undefined;
   try {

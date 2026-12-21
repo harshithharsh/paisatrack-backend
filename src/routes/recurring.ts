@@ -50,7 +50,7 @@ export function recurringRouter(today: () => string = localToday): Router {
     const parsed = itemSchema.safeParse(req.body);
     if (!parsed.success) return invalid(res, parsed.error);
     const store = await load(repo);
-    const item = { id: store.nextId, ...parsed.data, payments: [] };
+    const item = { id: store.nextId, ...parsed.data, since: thisMonth(), payments: [] };
     await save(repo, { nextId: store.nextId + 1, items: [...store.items, item] });
     res.status(201).json(viewOf(item, thisMonth(), today()));
   }));
