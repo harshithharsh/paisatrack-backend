@@ -55,8 +55,8 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
   };
 
   const claudeFailure = (res: Response, err: unknown) => {
-    if (err instanceof Anthropic.AuthenticationError) return fail(res, 400, 'bad_api_key', 'Anthropic didn’t accept the API key. Check it in Settings.');
-    if (err instanceof Anthropic.PermissionDeniedError) return fail(res, 400, 'bad_api_key', 'That API key isn’t allowed to use this model. Check it in Settings.');
+    if (err instanceof Anthropic.AuthenticationError) return fail(res, 400, 'bad_api_key', 'Anthropic didn’t accept the API key. The key on the PaisaTrack server needs replacing.');
+    if (err instanceof Anthropic.PermissionDeniedError) return fail(res, 400, 'bad_api_key', 'The API key on the PaisaTrack server isn’t allowed to use this model.');
     if (err instanceof Anthropic.RateLimitError) return fail(res, 429, 'rate_limited', 'Too many requests right now. Try again in a minute.');
     if (err instanceof Anthropic.BadRequestError) return fail(res, 400, 'assistant_error', `Rupa couldn’t handle that: ${err.message}`);
     if (err instanceof Anthropic.APIConnectionError) return fail(res, 502, 'unreachable', 'Couldn’t reach Anthropic. Check your internet connection.');
@@ -77,7 +77,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
     // The conversation belongs to the provider that wrote it; after switching provider, start a new chat.
     const sentFor = (req.body as { provider?: unknown } | undefined)?.provider;
     if (sentFor !== undefined && sentFor !== settings.provider) {
-      return fail(res, 409, 'provider_changed', 'Rupa was switched to another provider in Settings. Start a new chat.');
+      return fail(res, 409, 'provider_changed', 'Rupa was switched to another AI provider. Start a new chat.');
     }
 
     // Files are checked here, before anything is sent to the provider; a blocked file stops the whole message.
@@ -105,8 +105,8 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
       if (!parsed.success) return fail(res, 400, 'invalid', 'Send the conversation as a list of messages');
       const history = parsed.data.messages as GeminiContent[];
       if (history[history.length - 1].role !== 'user') return fail(res, 400, 'invalid', 'The last message must be yours');
-      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Add your Gemini API key in Settings to use Rupa.');
-      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Pick a Gemini model in Settings.');
+      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Rupa isn’t set up yet: an AI key needs to be added on the PaisaTrack server.');
+      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Rupa isn’t set up yet: a Gemini model needs to be chosen on the PaisaTrack server.');
       const files = filesFor(parsed.data.attachments);
       if (!Array.isArray(files)) return files;
       if (files.length) {
@@ -130,7 +130,7 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
     if (!parsed.success) return fail(res, 400, 'invalid', 'Send the conversation as a list of messages');
     const history = parsed.data.messages as Anthropic.Beta.BetaMessageParam[];
     if (history[history.length - 1].role !== 'user') return fail(res, 400, 'invalid', 'The last message must be yours');
-    if (!settings.apiKey) return fail(res, 409, 'no_api_key', 'Add your Anthropic API key in Settings to use Rupa.');
+    if (!settings.apiKey) return fail(res, 409, 'no_api_key', 'Rupa isn’t set up yet: an AI key needs to be added on the PaisaTrack server.');
     const files = filesFor(parsed.data.attachments);
     if (!Array.isArray(files)) return files;
     if (files.length) {
@@ -162,10 +162,10 @@ export function assistantRouter({ budget, dataSource, createClient = anthropicCr
       logger.info('assistant brief done', { provider: settings.provider, model, status: res.statusCode, ms: Date.now() - started, ...body });
     });
     if (settings.provider === 'gemini') {
-      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Add your Gemini API key in Settings to get the brief.');
-      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Pick a Gemini model in Settings.');
+      if (!settings.gemini.apiKey) return fail(res, 409, 'no_api_key', 'Rupa isn’t set up yet: an AI key needs to be added on the PaisaTrack server.');
+      if (!settings.gemini.model) return fail(res, 409, 'no_model', 'Rupa isn’t set up yet: a Gemini model needs to be chosen on the PaisaTrack server.');
     } else if (!settings.apiKey) {
-      return fail(res, 409, 'no_api_key', 'Add your Anthropic API key in Settings to get the brief.');
+      return fail(res, 409, 'no_api_key', 'Rupa isn’t set up yet: an AI key needs to be added on the PaisaTrack server.');
     }
     const facts = await briefFacts(repo, dataSource, budget, today());
     if (!facts) return fail(res, 409, 'no_data', repo.userId === OWNER_ID ? 'There is nothing to brief yet. Sync INDmoney or add an investment first.' : 'There is nothing to brief yet. Add an investment first.');

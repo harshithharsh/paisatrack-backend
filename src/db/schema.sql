@@ -85,6 +85,8 @@ ALTER TABLE goals ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT true
 
 -- Goals can also count specific holdings ({ key, name, assetType }), so asset types are optional.
 ALTER TABLE goals ADD COLUMN IF NOT EXISTS holdings JSONB NOT NULL DEFAULT '[]';
+-- The order the user arranged goals in (0 first). NULL until arranged: those follow, by target date.
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS position INTEGER;
 ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_asset_types_check;
 
 -- Investments the user adds by hand (not tracked by INDmoney). Merged into holdings at read time.

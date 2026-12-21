@@ -70,7 +70,7 @@ describe('assistant settings', () => {
 });
 
 describe('assistant chat', () => {
-  it('asks for a key in Settings before it can chat', async () => {
+  it('says Rupa isn’t set up when the server has no key', async () => {
     const { app } = await setup();
     const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'hi' }] });
     expect(res.status).toBe(409);

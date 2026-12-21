@@ -100,6 +100,30 @@ describe('goals API', () => {
   };
   const body = { name: 'Emergency fund', targetAmount: 500000, targetDate: '2027-10-24', assetTypes: ['Mutual Funds', 'Mutual Funds', 'Gold'] };
 
+  it('lists goals in the order the user arranged, with new and unarranged goals after', async () => {
+    const { app } = setup();
+    const make = async (name: string, targetDate: string) => (await request(app).post('/api/goals').send({ ...body, name, targetDate })).body.id as number;
+    const a = await make('A', '2027-01-01');
+    const b = await make('B', '2028-01-01');
+    const c = await make('C', '2029-01-01');
+    const names = async () => (await request(app).get('/api/goals')).body.goals.map((g: { name: string }) => g.name);
+    expect(await names()).toEqual(['A', 'B', 'C']); // by target date until arranged
+
+    // Goals left out of the order follow the arranged ones, by target date.
+    const partial = await request(app).put('/api/goals/order').send({ ids: [c] });
+    expect(partial.status).toBe(200);
+    expect(partial.body.goals.map((g: { name: string }) => g.name)).toEqual(['C', 'A', 'B']);
+
+    // Once all are arranged, a new goal goes to the end, whatever its date.
+    await request(app).put('/api/goals/order').send({ ids: [c, a, b] });
+    await make('D', '2026-12-31');
+    expect(await names()).toEqual(['C', 'A', 'B', 'D']);
+
+    expect((await request(app).put('/api/goals/order').send({ ids: [a, 9999] })).status).toBe(404);
+    expect((await request(app).put('/api/goals/order').send({ ids: 'nope' })).status).toBe(400);
+    expect(await names()).toEqual(['C', 'A', 'B', 'D']);
+  });
+
   it('counts tagged reward points toward a saving goal at their ₹ estimate', async () => {
     const { app } = setup();
     await request(app).post('/api/sync/refresh');

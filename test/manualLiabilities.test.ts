@@ -93,6 +93,41 @@ describe('loan status', () => {
     expect(items.find((i: { manualId: number }) => i.manualId === m.id).status).toBe('active');
   });
 
+  it('keeps loan amount, type and interest per loan, and a synced loan’s outstanding replaces INDmoney’s everywhere', async () => {
+    const { app } = setup();
+    await request(app).post('/api/sync/refresh');
+    const mine = (await request(app).post('/api/liabilities/manual').send({ ...car, amount: 100000 })).body;
+    const before = (await request(app).get('/api/portfolio/liabilities')).body;
+    const synced = before.items.find((i: { kind: string; source?: string }) => i.kind === 'loan' && !i.source);
+    expect(synced).toMatchObject({ amount: 380000, detail: 'Car Loan', loanAmount: null, interestRate: null });
+    expect(before.loanAmountTotal).toBeNull();
+    const worthBefore = (await request(app).get('/api/dashboard/summary')).body.summary.netWorth.value;
+
+    // INDmoney's loan: you paid it down to ₹3,00,000, it was ₹5L at 9.5%, and it's a gold loan.
+    const saved = await request(app).put('/api/liabilities/edits').send({ key: synced.statusKey, outstanding: 300000, loanAmount: 500000, interestRate: 9.5, loanType: 'Gold loan' });
+    expect(saved.status).toBe(200);
+    await request(app).put('/api/liabilities/edits').send({ key: `manual:${mine.id}`, loanAmount: 150000, interestRate: 8 });
+
+    const after = (await request(app).get('/api/portfolio/liabilities')).body;
+    expect(after.items.find((i: { statusKey?: string }) => i.statusKey === synced.statusKey))
+      .toMatchObject({ amount: 300000, reportedAmount: 380000, detail: 'Gold loan', loanAmount: 500000, interestRate: 9.5 });
+    expect(after.items.find((i: { manualId?: number }) => i.manualId === mine.id)).toMatchObject({ amount: 100000, loanAmount: 150000, interestRate: 8 });
+    expect(after).toMatchObject({ loansTotal: 400000, total: before.total - 80000, loanAmountTotal: 650000 });
+    // The new outstanding counts in net worth too.
+    expect((await request(app).get('/api/dashboard/summary')).body.summary.netWorth.value).toBe(worthBefore + 80000);
+
+    // Your own loan's outstanding stays on the loan; unknown keys and bad values are refused.
+    expect((await request(app).put('/api/liabilities/edits').send({ key: `manual:${mine.id}`, outstanding: 1 })).status).toBe(400);
+    expect((await request(app).put('/api/liabilities/edits').send({ key: 'manual:9999', loanAmount: 1 })).status).toBe(404);
+    expect((await request(app).put('/api/liabilities/edits').send({ key: synced.statusKey, interestRate: 140 })).status).toBe(400);
+
+    // Clearing the outstanding goes back to INDmoney's figure; the rest stays.
+    await request(app).put('/api/liabilities/edits').send({ key: synced.statusKey, outstanding: null });
+    const cleared = (await request(app).get('/api/portfolio/liabilities')).body.items.find((i: { statusKey?: string }) => i.statusKey === synced.statusKey);
+    expect(cleared).toMatchObject({ amount: 380000, loanAmount: 500000, detail: 'Gold loan' });
+    expect(cleared.reportedAmount).toBeUndefined();
+  });
+
   it('counts a loan you marked Closed as ₹0 everywhere, and its amount again once reopened', async () => {
     const { app } = setup();
     await request(app).post('/api/sync/refresh');

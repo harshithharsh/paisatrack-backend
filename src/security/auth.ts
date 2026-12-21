@@ -298,6 +298,15 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     res.json(await view(null));
   }));
 
+  /** Changes the signed-in person's own name (shown in the app; sign-in still uses email or Google). */
+  r.put('/name', wrap(async (req, res) => {
+    const user = await userOf(req);
+    if (!user) return fail(res, 401, 'unauthenticated', 'Log in to continue.');
+    const parsed = z.object({ name }).safeParse(req.body);
+    if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Enter your name');
+    res.json(await view(await repo.setUserName(user.id, parsed.data.name)));
+  }));
+
   r.post('/logout', wrap(async (req, res) => {
     const token = cookieOf(req);
     if (token) await repo.deleteSession(sha(token));

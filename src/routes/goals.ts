@@ -7,6 +7,7 @@ import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
 import { paymentsFor, receiptsFor } from '../services/goalReceipts.js';
+import { editedSnapshot } from '../services/loanEdits.js';
 import { portfolioView } from '../services/portfolioView.js';
 
 const isoDate = z
@@ -99,7 +100,7 @@ export function goalsRouter({ dataSource, today = localToday }: {
     return view.available ? view.holdings : null;
   };
   const debtsNow = async (repo: UserRepository): Promise<Debt[]> => {
-    const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource), countedManualLiabilities(repo)]);
+    const [snap, manual] = await Promise.all([repo.latestSnapshot(dataSource).then((s) => editedSnapshot(repo, s)), countedManualLiabilities(repo)]);
     return availableDebts(snap?.liabilities?.items ?? [], manual);
   };
 
@@ -264,6 +265,16 @@ export function goalsRouter({ dataSource, today = localToday }: {
   }));
 
   r.post('/', wrap(async (req, res, repo) => send(res, await create(repo, req.body), true)));
+
+  r.put('/order', wrap(async (req, res, repo) => {
+    const parsed = z.object({ ids: z.array(z.number().int().positive()).max(500) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: { code: 'invalid', message: 'Send { "ids": [goal ids in order] }' } });
+    const ids = [...new Set(parsed.data.ids)];
+    const known = new Set((await repo.listGoals()).map((g) => g.id));
+    if (ids.some((id) => !known.has(id))) return res.status(404).json({ error: { code: 'not_found', message: 'Goal not found' } });
+    await repo.reorderGoals(ids);
+    res.json(await list(repo));
+  }));
 
   r.put('/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);

@@ -181,11 +181,13 @@ describe.each(backends)('two users, $name', ({ make }) => {
         ['reopen goal', me.post(`/goals/${theirs.goal.id}/reopen`)],
         ['pause goal', me.patch(`/goals/${theirs.goal.id}/enabled`, { enabled: false })],
         ['delete goal', me.del(`/goals/${theirs.goal.id}`)],
+        ['reorder goals', me.put('/goals/order', { ids: [theirs.goal.id, mine.goal.id] })],
         // Manual investments and liabilities
         ['edit investment', me.put(`/investments/manual/${theirs.investment.id}`, { name: 'HIJACK', assetType: 'Gold', currentValue: 1 })],
         ['delete investment', me.del(`/investments/manual/${theirs.investment.id}`)],
         ['edit liability', me.put(`/liabilities/manual/${theirs.liability.id}`, { name: 'HIJACK', kind: 'loan', amount: 1 })],
         ['delete liability', me.del(`/liabilities/manual/${theirs.liability.id}`)],
+        ['edit their loan details', me.put('/liabilities/edits', { key: `manual:${theirs.liability.id}`, loanAmount: 1, interestRate: 1 })],
         // Reward points
         ['edit reward program', me.put(`/rewards/${theirs.reward.id}`, { name: 'HIJACK', points: 1 })],
         ['add reward entry', me.post(`/rewards/${theirs.reward.id}/entries`, { date: `${MONTH}-11`, points: 5 })],

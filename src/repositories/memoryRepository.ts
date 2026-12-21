@@ -68,6 +68,12 @@ export class MemoryRepository implements Repository {
     user.email = email.toLowerCase();
     return user;
   }
+  async setUserName(id: number, name: string) {
+    const user = this.users.find((u) => u.id === id);
+    if (!user) return null;
+    user.name = name;
+    return user;
+  }
   async findUserByGoogleSub(sub: string) {
     return this.users.find((u) => u.googleSub === sub) ?? null;
   }
@@ -109,6 +115,7 @@ export class MemoryUserRepository implements UserRepository {
   snapshots: Snapshot[] = [];
   raw: { syncRunId: number; toolName: string; args: unknown; payload: unknown }[] = [];
   goals: Goal[] = [];
+  private goalOrder = new Map<number, number>();
   manual: ManualInvestment[] = [];
   liabilities: ManualLiability[] = [];
   budgetCategories: BudgetCategory[] = [];
@@ -176,7 +183,8 @@ export class MemoryUserRepository implements UserRepository {
       }));
   }
   async listGoals() {
-    return [...this.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate) || a.id - b.id);
+    const pos = (g: Goal) => this.goalOrder.get(g.id) ?? Infinity;
+    return [...this.goals].sort((a, b) => pos(a) - pos(b) || a.targetDate.localeCompare(b.targetDate) || a.id - b.id);
   }
   async createGoal(g: GoalInput, b: GoalBaseline) {
     const now = new Date().toISOString();
@@ -210,6 +218,9 @@ export class MemoryUserRepository implements UserRepository {
     if (!goal) return null;
     Object.assign(goal, { enabled, updatedAt: new Date().toISOString() });
     return goal;
+  }
+  async reorderGoals(ids: number[]) {
+    this.goalOrder = new Map(ids.map((id, i) => [id, i]));
   }
   async listManualInvestments() {
     return [...this.manual].sort((a, b) => b.currentValue - a.currentValue || a.id - b.id);

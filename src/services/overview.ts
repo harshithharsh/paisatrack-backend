@@ -1,3 +1,4 @@
+import { editedSnapshot } from './loanEdits.js';
 import { countedManualLiabilities } from './loanStatus.js';
 import { monthOf } from '../domain/budget.js';
 import { availableDebts, computeGoalProgress } from '../domain/goals.js';
@@ -25,7 +26,7 @@ export async function briefFacts(repo: UserRepository, dataSource: DataSource, b
   const s = view.summary;
   const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const [snap, manualDebts, goals, month, programs] = await Promise.all([
-    repo.latestSnapshot(dataSource), countedManualLiabilities(repo), repo.listGoals(),
+    repo.latestSnapshot(dataSource).then((s) => editedSnapshot(repo, s)), countedManualLiabilities(repo), repo.listGoals(),
     budget.view(repo, monthOf(today)) as Promise<unknown> as Promise<MonthView>,
     repo.listRewardPrograms(),
   ]);

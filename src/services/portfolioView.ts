@@ -1,3 +1,4 @@
+import { editedSnapshot } from './loanEdits.js';
 import { countedManualLiabilities } from './loanStatus.js';
 import { computeAllocation, computeSummary } from '../domain/calculations.js';
 import { manualToHolding } from '../domain/manual.js';
@@ -73,7 +74,7 @@ export async function renameAssetType(repo: UserRepository, from: string, to: st
 
 export async function portfolioView(repo: UserRepository, dataSource: DataSource): Promise<PortfolioView> {
   const [snapshot, manual, manualDebts, hidden, names] = await Promise.all([
-    repo.latestSnapshot(dataSource),
+    repo.latestSnapshot(dataSource).then((s) => editedSnapshot(repo, s)),
     repo.listManualInvestments(),
     countedManualLiabilities(repo),
     hiddenHoldings(repo),

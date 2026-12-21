@@ -154,4 +154,19 @@ describe('sign-up', () => {
     expect(res.status).toBe(429);
     expect(repo.users).toHaveLength(1);
   });
+
+describe('changing your name', () => {
+  it('renames only the signed-in person, checks the name, and needs a session', async () => {
+    const { app, repo } = make({ OPEN_SIGNUP: 'true' });
+    const owner = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Owner', password: SECRET }));
+    expect((await request(app).put('/api/auth/name').send({ name: 'Nobody' })).status).toBe(401);
+    expect((await request(app).put('/api/auth/name').set('Cookie', owner).send({ name: '   ' })).status).toBe(400);
+    const res = await request(app).put('/api/auth/name').set('Cookie', owner).send({ name: '  Harshith A S ' });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ authenticated: true, name: 'Harshith A S', isOwner: true });
+    expect((await request(app).get('/api/auth/me').set('Cookie', owner)).body.name).toBe('Harshith A S');
+    expect(repo.users.map((u) => u.name)).toEqual(['Harshith A S']);
+  });
+});
+
 });

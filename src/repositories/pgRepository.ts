@@ -254,6 +254,11 @@ export class PgRepository implements Repository {
     return rows[0] ? toUser(rows[0]) : null;
   }
 
+  async setUserName(id: number, name: string) {
+    const { rows } = await this.pool.query('UPDATE users SET name = $2 WHERE id = $1 RETURNING *', [id, name]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
   async findUserByGoogleSub(sub: string) {
     const { rows } = await this.pool.query('SELECT * FROM users WHERE google_sub = $1', [sub]);
     return rows[0] ? toUser(rows[0]) : null;
@@ -461,7 +466,7 @@ class PgUserRepository implements UserRepository {
   }
 
   async listGoals() {
-    const { rows } = await this.pool.query(`SELECT ${GOAL_COLUMNS} FROM goals WHERE user_id = $1 ORDER BY target_date, id`, [this.uid]);
+    const { rows } = await this.pool.query(`SELECT ${GOAL_COLUMNS} FROM goals WHERE user_id = $1 ORDER BY position NULLS LAST, target_date, id`, [this.uid]);
     return rows.map(toGoal);
   }
 
@@ -510,6 +515,15 @@ class PgUserRepository implements UserRepository {
       [id, enabled, this.uid],
     );
     return rows[0] ? toGoal(rows[0]) : null;
+  }
+
+  async reorderGoals(ids: number[]) {
+    await this.pool.query(
+      `UPDATE goals g SET position = CASE WHEN o.pos IS NULL THEN NULL ELSE o.pos - 1 END
+       FROM goals x LEFT JOIN unnest($2::int[]) WITH ORDINALITY AS o(id, pos) ON o.id = x.id
+       WHERE g.id = x.id AND g.user_id = $1`,
+      [this.uid, ids],
+    );
   }
 
   async listManualInvestments() {

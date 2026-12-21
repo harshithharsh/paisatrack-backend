@@ -90,6 +90,7 @@ export interface Repository extends SecretStore {
   createUser(input: { name: string; email: string | null; passwordHash: string; passwordSalt: string }): Promise<User>;
   /** Throws on a duplicate email. */
   setUserEmail(id: number, email: string): Promise<User | null>;
+  setUserName(id: number, name: string): Promise<User | null>;
   findUserByGoogleSub(sub: string): Promise<User | null>;
   /** Links a Google account. Throws if that Google account is already linked to someone else. */
   setUserGoogleSub(id: number, sub: string): Promise<User | null>;
@@ -137,6 +138,8 @@ export interface UserRepository {
   /** closedAmount null reopens the goal. */
   setGoalClosed(id: number, closed: { closedAmount: number } | null): Promise<Goal | null>;
   setGoalEnabled(id: number, enabled: boolean): Promise<Goal | null>;
+  /** Saves the order goals are listed in: `ids` first, in that order; goals left out follow by target date. */
+  reorderGoals(ids: number[]): Promise<void>;
 
   listManualInvestments(): Promise<ManualInvestment[]>;
   createManualInvestment(input: ManualInvestmentInput): Promise<ManualInvestment>;

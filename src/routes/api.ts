@@ -11,6 +11,7 @@ import { hiddenHoldings, portfolioView, renameAssetType, setHiddenHoldings } fro
 import { LOAN_STATUSES, statusKey, type Liability, type LoanStatus } from '../domain/types.js';
 
 import { countedAmount, LOAN_STATUS_KEY as STATUS_KEY, loanStatuses } from '../services/loanStatus.js';
+import { editedLoan, editReport, loanEdits, loanEditSchema, saveLoanEdit } from '../services/loanEdits.js';
 import { z } from 'zod';
 import { SyncInProgressError, type SyncService } from '../services/syncService.js';
 
@@ -107,12 +108,13 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   // INDmoney's reported liabilities plus debts the user added by hand.
   r.get('/portfolio/liabilities', wrap(async (_req, res, repo) => {
     const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
-    const reported = snap?.liabilities ?? null;
-    const statuses = await loanStatuses(repo);
+    const [statuses, edits] = await Promise.all([loanStatuses(repo), loanEdits(repo)]);
+    // Your edits (loan amount, type, interest, and a synced loan's outstanding) apply before any total.
+    const reported = snap?.liabilities ? editReport(snap.liabilities, edits).report : null;
     // A loan you marked Closed counts ₹0; its row keeps the amount you typed (typedAmount) for reference.
     const manual = manualRows.map((m) => {
       const counted = countedAmount(m, statuses);
-      const l = manualToLiability({ ...m, amount: counted });
+      const l = editedLoan(manualToLiability({ ...m, amount: counted }), edits);
       return counted === m.amount ? l : { ...l, typedAmount: m.amount };
     });
     if (!reported && manual.length === 0) {
@@ -128,6 +130,8 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     const withStatus = (l: Liability) => (l.kind === 'loan' ? { ...l, status: statuses[statusKey(l)] ?? 'active', statusKey: statusKey(l) } : l);
     const sumKind = (k: string) => manual.filter((m) => m.kind === k).reduce((x, m) => x + (m.amount ?? 0), 0);
     const manualTotal = Math.round(manual.reduce((x, m) => x + (m.amount ?? 0), 0) * 100) / 100;
+    const items = [...(reported?.items ?? []), ...manual].map(withStatus);
+    const loanAmounts = items.filter((l) => l.kind !== 'credit_card').map((l) => (l as { loanAmount?: number | null }).loanAmount);
     res.json({
       available: true,
       dataSource: source.dataSource,
@@ -142,8 +146,34 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
       reportedTotal: reported?.total ?? null,
       reportedItemsTotal: reported?.itemsTotal ?? null,
       manualTotal,
-      items: [...(reported?.items ?? []), ...manual].map(withStatus),
+      // What was borrowed across the loans you entered a loan amount for (null when none has one).
+      loanAmountTotal: loanAmounts.some((a) => a != null) ? Math.round(loanAmounts.reduce<number>((x, a) => x + (a ?? 0), 0) * 100) / 100 : null,
+      items,
     });
+  }));
+
+  /**
+   * Saves what you set on one loan: loan amount, loan type, interest % and, for a synced loan, the outstanding
+   * (key from GET /portfolio/liabilities: statusKey). null clears a field; a field left out is kept.
+   */
+  r.put('/liabilities/edits', wrap(async (req, res, repo) => {
+    const parsed = loanEditSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: { code: 'invalid', message: parsed.error.issues[0]?.message ?? 'Check the loan details' } });
+    }
+    const { key, ...change } = parsed.data;
+    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
+    const loans = [
+      ...(snap?.liabilities?.items ?? []).filter((l) => l.kind === 'loan'),
+      ...manualRows.filter((m) => m.kind === 'loan').map(manualToLiability),
+    ];
+    const loan = loans.find((l) => statusKey(l) === key);
+    if (!loan) return res.status(404).json({ error: { code: 'not_found', message: 'Loan not found' } });
+    // Your own loan's outstanding is edited on the loan itself, so it stays in one place.
+    if (loan.source === 'manual' && change.outstanding !== undefined && change.outstanding !== null) {
+      return res.status(400).json({ error: { code: 'invalid', message: 'Change this loan’s outstanding in its own form.' } });
+    }
+    res.json({ key, ...(await saveLoanEdit(repo, key, change)) });
   }));
 
   /** Sets your status for one loan (key from GET /portfolio/liabilities: statusKey). */
