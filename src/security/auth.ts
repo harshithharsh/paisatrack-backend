@@ -58,6 +58,8 @@ export interface AuthOptions {
   ownerEmail?: string;
   /** Checks Google ID tokens. Unset = Google sign-in is off. */
   googleVerifier?: GoogleVerifier;
+  /** Mark the session cookie Secure (HTTPS only). On when the app is served over HTTPS. */
+  secureCookie?: boolean;
   now?: () => number;
 }
 
@@ -66,7 +68,7 @@ export interface AuthOptions {
  * cookie then says who they are. The guard puts that user's own repository on the request, which is the only way
  * routes reach data. Until the first account exists the app is open (so it can be set up) and acts as the owner.
  */
-export function createAuth(repo: Repository, { inviteCode, openSignup = false, ownerEmail, googleVerifier, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
+export function createAuth(repo: Repository, { inviteCode, openSignup = false, ownerEmail, googleVerifier, secureCookie = false, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
   const locks = lockouts(now);
   /** Who can make a new account: nobody, people with the invite code, or anyone. */
   const signupMode: 'closed' | 'invite' | 'open' = openSignup ? 'open' : inviteCode ? 'invite' : 'closed';
@@ -102,7 +104,7 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     return session ? repo.getUser(session.userId) : null;
   };
   const setCookie = (res: Response, value: string, maxAge: number) =>
-    res.setHeader('Set-Cookie', `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`);
+    res.setHeader('Set-Cookie', `${COOKIE}=${value}; HttpOnly;${secureCookie ? ' Secure;' : ''} SameSite=Lax; Path=/; Max-Age=${maxAge}`);
   const startSession = async (res: Response, user: User) => {
     const token = randomBytes(32).toString('base64url');
     await repo.createSession(user.id, sha(token), now() + SESSION_DAYS * 86_400_000, MAX_SESSIONS);

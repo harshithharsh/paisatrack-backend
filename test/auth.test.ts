@@ -49,6 +49,14 @@ describe('login', () => {
     expect((await request(app).post('/api/auth/setup').send({ name: 'Other', password: SECRET })).status).toBe(409);
   });
 
+  it('marks the session cookie Secure only when the app is served over HTTPS', async () => {
+    const plain = await request(make().app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    expect(plain.headers['set-cookie'][0]).not.toMatch(/Secure/);
+    const https = make({ FRONTEND_URL: 'https://paisatrack.example.com', BACKEND_URL: 'https://paisatrack.example.com' });
+    const secure = await request(https.app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    expect(secure.headers['set-cookie'][0]).toMatch(/HttpOnly; Secure; SameSite=Lax/);
+  });
+
   it('lets the owner from before emails log in with the password alone, logs out, and locks after repeated wrong passwords', async () => {
     const { app } = make();
     const first = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET }));
@@ -153,6 +161,17 @@ describe('sign-up', () => {
     const res = await request(app).post('/api/auth/signup').send(person);
     expect(res.status).toBe(429);
     expect(repo.users).toHaveLength(1);
+  });
+
+  it('behind a proxy on this machine, locks out the guesser only, by their forwarded address', async () => {
+    const { app, repo } = await withOwner();
+    for (let i = 0; i < 5; i++) {
+      await request(app).post('/api/auth/signup').set('X-Forwarded-For', '203.0.113.5').send({ ...person, inviteCode: `guess-${i}-guess` });
+    }
+    expect((await request(app).post('/api/auth/signup').set('X-Forwarded-For', '203.0.113.5').send(person)).status).toBe(429);
+    // Someone else coming through the same proxy is not locked out.
+    expect((await request(app).post('/api/auth/signup').set('X-Forwarded-For', '198.51.100.9').send(person)).status).toBe(201);
+    expect(repo.users).toHaveLength(2);
   });
 
 describe('changing your name', () => {

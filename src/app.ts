@@ -58,6 +58,10 @@ export function createApp(
   });
   const app = express();
   app.disable('x-powered-by');
+  // Behind a reverse proxy on this machine (nginx in production, the phone dev proxy here), take the client's
+  // address from X-Forwarded-For so sign-in lockouts apply per person, not to everyone at once.
+  // Only a proxy on loopback is trusted: a client elsewhere can't fake its address with that header.
+  app.set('trust proxy', 'loopback');
   // Basic hardening headers on every response (no sniffing, no framing, no referrer leaks; HTTPS-only once hosted).
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -78,7 +82,7 @@ export function createApp(
   // which is the only way the routes reach data. Before the first account exists the app is open so it can be set up.
   const googleClientIds = (config.GOOGLE_CLIENT_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   const googleVerifier = options.googleVerifier ?? (googleClientIds.length ? createGoogleVerifier(googleClientIds) : undefined);
-  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier });
+  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier, secureCookie: config.FRONTEND_URL.startsWith('https://') });
   app.use('/api/auth', auth.router);
   // Public pages (no sign-in): the privacy policy and support page, linked from the app and the store listing.
   app.use('/api/legal', legalRouter(options.env));
