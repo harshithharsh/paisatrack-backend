@@ -207,8 +207,11 @@ describe('assistant chat', () => {
   it('records a card bill paid from the bank as one transfer, with undo', async () => {
     const holder: { create?: CreateMessage } = {};
     const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'Union Bank Of India', balance: 5000 });
+    await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Atlas', balance: 1500 });
     holder.create = scripted([
-      { stop: 'tool_use', content: [tool('a', 'add_transfer', { date: '2026-11-14', amount: 1500, from_account: { kind: 'bank', name: 'Union Bank Of India' }, to_account: { kind: 'credit_card', name: 'Atlas' }, note: 'Card bill' })] },
+      // Rupa's casing and spacing differ from the account's; the saved transfer uses the account's own name.
+      { stop: 'tool_use', content: [tool('a', 'add_transfer', { date: '2026-11-14', amount: 1500, from_account: { kind: 'bank', name: 'union bank  of india' }, to_account: { kind: 'credit_card', name: 'Atlas' }, note: 'Card bill' })] },
       { stop: 'end_turn', content: [text('Recorded.')] },
     ]).create;
     const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'paid atlas bill 1500 from union bank' }] });
@@ -219,6 +222,27 @@ describe('assistant chat', () => {
     expect((await request(app).delete(`/api${res.body.changes[0].undo.path}`)).status).toBe(204);
     b = (await request(app).get('/api/budget?month=2026-11')).body;
     expect(b.transfers).toEqual([]);
+  });
+
+  it('refuses a transfer to an account that does not exist, and tells Rupa the real names', async () => {
+    const holder: { create?: CreateMessage } = {};
+    const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: (p) => holder.create!(p) });
+    await request(app).post('/api/budget/accounts').send({ kind: 'bank', name: 'HDFC Bank', balance: 90000 });
+    await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'HDFC Regalia Gold Credit Card', balance: 26232 });
+    const fake = scripted([
+      // An old name from the notes: refused.
+      { stop: 'tool_use', content: [tool('a', 'add_transfer', { date: '2026-11-14', amount: 26232, from_account: { kind: 'bank', name: 'HDFC Bank' }, to_account: { kind: 'credit_card', name: 'HDFC Regalia •• 1387' } })] },
+      { stop: 'tool_use', content: [tool('b', 'add_transfer', { date: '2026-11-14', amount: 26232, from_account: { kind: 'bank', name: 'HDFC Bank' }, to_account: { kind: 'credit_card', name: 'HDFC Regalia Gold Credit Card' } })] },
+      { stop: 'end_turn', content: [text('Paid.')] },
+    ]);
+    holder.create = fake.create;
+    const res = await request(app).post('/api/assistant/chat').send({ messages: [{ role: 'user', content: 'paid regalia bill 26232 from hdfc' }] });
+    const refusal = JSON.stringify(fake.calls[1]);
+    expect(refusal).toContain('No account named \\"HDFC Regalia •• 1387\\"');
+    expect(refusal).toContain('HDFC Regalia Gold Credit Card (credit_card)');
+    expect(res.body.changes.map((c: { summary: string }) => c.summary)).toEqual(['Moved ₹26,232 from HDFC Bank to HDFC Regalia Gold Credit Card · 2026-11-14']);
+    const card = (await request(app).get('/api/budget?month=2026-11')).body.accounts.find((a: { name: string }) => a.name === 'HDFC Regalia Gold Credit Card');
+    expect(card.balance).toBe(0);
   });
 
   it('reads every holding, synced and hand-added, and can narrow them to one asset type', async () => {

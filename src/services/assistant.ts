@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
-import { isCurrency, monthOf } from '../domain/budget.js';
+import { isCurrency, monthOf, type AccountKind } from '../domain/budget.js';
 import type { UserRepository } from '../repositories/types.js';
 import { accountSchema, addBudgetLine, changeBudgetLine, checkTransaction, itemSchema, transferSchema, type BudgetRouter } from '../routes/budget.js';
 import type { GoalResult, GoalWriter } from '../routes/goals.js';
@@ -430,6 +430,22 @@ function toolbox(
     if (!checked.ok) throw new ToolError(checked.message);
     return checked.txn;
   };
+  /**
+   * An account Rupa names must be one of the user's accounts, or money would move to a name nothing shows (an old
+   * name from the notes, a guess). Matched without regard to capitals or spacing, and saved as the account is named.
+   * A transaction may still name cash or an "other" account that is not in the list, as the Add transaction form allows;
+   * a transfer moves two balances, so both of its accounts must exist.
+   */
+  const knownAccount = async (ref: { kind: AccountKind; name: string }, allowOther: boolean) => {
+    const norm = (n: string) => n.trim().replace(/\s+/g, ' ').toLowerCase();
+    // The list get_budget shows (it also sets up a new budget's starting accounts, such as Cash).
+    const accounts = (await viewOf(monthOf(new Date()))).accounts as { kind: AccountKind; name: string }[];
+    const byName = accounts.filter((a) => norm(a.name) === norm(ref.name));
+    const found = byName.find((a) => a.kind === ref.kind) ?? (byName.length === 1 ? byName[0] : undefined);
+    if (found) return { kind: found.kind, name: found.name };
+    if (allowOther && (ref.kind === 'other' || ref.kind === 'cash')) return { kind: ref.kind, name: ref.name.trim() };
+    throw new ToolError(`No account named "${ref.name}". Use one of these, exactly: ${accounts.map((a) => `${a.name} (${a.kind})`).join(', ') || 'none yet'}.`);
+  };
 
   const run = async (name: string, raw: unknown): Promise<unknown> => {
     switch (name) {
@@ -463,6 +479,7 @@ function toolbox(
       }
       case 'add_transaction': {
         const i = inputs.add.parse(raw);
+        if (i.account) i.account = await knownAccount(i.account, true);
         const t = await check({
           date: i.date, amount: i.amount, currency: i.currency ?? 'INR', foreignAmount: i.foreign_amount ?? null, fxRate: i.fx_rate ?? null,
           categoryId: i.category_id, itemId: i.line_id ?? null, account: i.account ?? null, description: i.description ?? null,
@@ -483,7 +500,7 @@ function toolbox(
           ...(i.amount !== undefined && { amount: i.amount }),
           ...(i.category_id !== undefined && { categoryId: i.category_id, itemId: null }),
           ...(i.line_id !== undefined && { itemId: i.line_id }),
-          ...(i.account !== undefined && { account: i.account }),
+          ...(i.account !== undefined && { account: i.account && (await knownAccount(i.account, true)) }),
           ...(i.description !== undefined && { description: i.description }),
         });
         const saved = await repo.updateBudgetTransaction(i.id, t as Parameters<UserRepository['updateBudgetTransaction']>[1]);
@@ -503,7 +520,9 @@ function toolbox(
       }
       case 'add_transfer': {
         const i = inputs.transfer.parse(raw);
-        const parsed = transferSchema.safeParse({ date: i.date, amount: i.amount, from: i.from_account, to: i.to_account, note: i.note ?? null });
+        const from = await knownAccount(i.from_account, false);
+        const to = await knownAccount(i.to_account, false);
+        const parsed = transferSchema.safeParse({ date: i.date, amount: i.amount, from, to, note: i.note ?? null });
         if (!parsed.success) throw new ToolError(parsed.error.issues[0]?.message ?? 'Invalid transfer');
         const saved = await repo.createBudgetTransfer(parsed.data);
         changes.push({

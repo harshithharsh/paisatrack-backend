@@ -448,6 +448,17 @@ describe('transfers between your own accounts', () => {
     const t = (await request(app).get('/api/budget?month=2026-11')).body.transfers[0];
     expect(t.from).toEqual({ kind: 'bank', name: 'Union Bank of India' });
   });
+
+  it('carries an account rename into Rupa’s notes, whole names only', async () => {
+    const { app, repo } = setup();
+    const owner = repo.forUser(1);
+    await owner.setSetting('assistant:notes', 'Card names: "axis petrol card" = Axis Bank •• 5291. Cashback goes to savings; Cash is the purse.');
+    const card = (await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Axis Bank •• 5291', balance: 0 })).body;
+    const cash = (await request(app).post('/api/budget/accounts').send({ kind: 'cash', name: 'Cash', balance: 0 })).body;
+    await request(app).put(`/api/budget/accounts/${card.id}`).send({ kind: 'credit_card', name: 'Axis Bank Petrol Credit Card', balance: 0 });
+    await request(app).put(`/api/budget/accounts/${cash.id}`).send({ kind: 'cash', name: 'Purse', balance: 0 });
+    expect(await owner.getSetting('assistant:notes')).toBe('Card names: "axis petrol card" = Axis Bank Petrol Credit Card. Cashback goes to savings; Purse is the purse.');
+  });
 });
 
 describe('exchange rate service', () => {

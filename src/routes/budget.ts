@@ -9,6 +9,7 @@ import type { DataSource } from '../domain/types.js';
 import type { Snapshot, UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
 import type { FxService } from '../services/fx.js';
+import { SETTING_KEYS } from './settings.js';
 
 /** INDmoney's asset type for bank savings accounts (networth_holdings asset_type SA). */
 export const SAVINGS_ASSET_TYPE = 'Savings Accounts';
@@ -208,6 +209,20 @@ export type BudgetTransactionBody = z.infer<typeof txnSchema>;
 
 const accountRef = z.object({ kind: z.enum(['bank', 'credit_card', 'cash', 'wallet', 'other']), name: z.string().trim().min(1).max(120) });
 /** Money moved between two of your own accounts. */
+/**
+ * Rupa's notes name accounts in plain text ("axis petrol card" = Axis Bank Petrol Credit Card). When an account is
+ * renamed, the notes follow, or Rupa would be pointed at a name that no longer exists. Only the whole name is
+ * replaced: renaming "Cash" leaves "Cashback" alone.
+ */
+export async function renameInNotes(repo: UserRepository, from: string, to: string) {
+  const notes = await repo.getSetting(SETTING_KEYS.notes);
+  if (!notes || !from.trim()) return;
+  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const whole = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'gu');
+  const next = notes.replace(whole, () => to);
+  if (next !== notes) await repo.setSetting(SETTING_KEYS.notes, next);
+}
+
 export const transferSchema = z.object({
   date: isoDate,
   amount: z.number().finite().positive('Amount must be more than zero').max(1e13, 'Amount is too large'),
@@ -522,7 +537,9 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     const existing = id ? (await repo.listBudgetAccounts()).find((x) => x.id === id) : undefined;
     if (!existing) return notFound(res, 'Account');
     try {
+      const oldName = existing.name;
       const a = await repo.updateBudgetAccount(existing.id, { ...parsed.data, currency: existing.currency });
+      if (a && a.name !== oldName) await renameInNotes(repo, oldName, a.name);
       return a ? res.json(a) : notFound(res, 'Account');
     } catch (err) {
       if (isDuplicate(err)) return duplicateAccount(res);
