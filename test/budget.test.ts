@@ -449,6 +449,42 @@ describe('transfers between your own accounts', () => {
     expect(t.from).toEqual({ kind: 'bank', name: 'Union Bank of India' });
   });
 
+  it('moves a typed balance by the difference when an older entry is edited or deleted', async () => {
+    const { app } = setup();
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    const cat = (await request(app).post('/api/budget/categories').send({ name: 'Food', kind: 'expense' })).body;
+    const bankRef = { kind: 'bank', name: 'HDFC Bank' };
+    const bank = (await request(app).post('/api/budget/accounts').send({ ...bankRef, balance: null })).body;
+    const card = (await request(app).post('/api/budget/accounts').send({ kind: 'credit_card', name: 'Regalia', balance: null })).body;
+    const body = (amount: number) => ({ date: '2026-11-10', amount, categoryId: cat.id, itemId: null, account: bankRef, description: 'Lunch' });
+    const old = (await request(app).post('/api/budget/transactions').send(body(100))).body;
+    const bill = (await request(app).post('/api/budget/transfers').send({ date: '2026-11-11', amount: 1000, from: bankRef, to: { kind: 'credit_card', name: 'Regalia' } })).body;
+    await tick();
+    // Balances typed after those entries: they already take them in.
+    await request(app).put(`/api/budget/accounts/${bank.id}`).send({ ...bankRef, balance: 5000 });
+    await request(app).put(`/api/budget/accounts/${card.id}`).send({ kind: 'credit_card', name: 'Regalia', balance: 2000 });
+    await tick();
+    const fresh = (await request(app).post('/api/budget/transactions').send(body(40))).body;
+    const balances = async () => {
+      const accounts = (await request(app).get('/api/budget?month=2026-11')).body.accounts as { name: string; balance: number }[];
+      return Object.fromEntries(accounts.filter((a) => a.name !== 'Cash').map((a) => [a.name, a.balance]));
+    };
+    expect(await balances()).toEqual({ 'HDFC Bank': 4960, Regalia: 2000 });
+
+    // ₹100 corrected to ₹150: the bank moves by the ₹50 difference.
+    await request(app).put(`/api/budget/transactions/${old.id}`).send(body(150));
+    expect(await balances()).toEqual({ 'HDFC Bank': 4910, Regalia: 2000 });
+    // A newer entry already counts as it is: changing it isn't counted twice.
+    await request(app).put(`/api/budget/transactions/${fresh.id}`).send(body(60));
+    expect(await balances()).toEqual({ 'HDFC Bank': 4890, Regalia: 2000 });
+    // The card bill was ₹1,200, not ₹1,000: the bank has ₹200 less, the card owes ₹200 less.
+    await request(app).put(`/api/budget/transfers/${bill.id}`).send({ date: '2026-11-11', amount: 1200, from: bankRef, to: { kind: 'credit_card', name: 'Regalia' } });
+    expect(await balances()).toEqual({ 'HDFC Bank': 4690, Regalia: 1800 });
+    // Deleting the older lunch gives its ₹150 back.
+    await request(app).delete(`/api/budget/transactions/${old.id}`);
+    expect(await balances()).toEqual({ 'HDFC Bank': 4840, Regalia: 1800 });
+  });
+
   it('carries an account rename into Rupa’s notes, whole names only', async () => {
     const { app, repo } = setup();
     const owner = repo.forUser(1);

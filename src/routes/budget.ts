@@ -139,24 +139,66 @@ export function sinceEntered(
   let change = 0;
   let count = 0;
   for (const t of recent) {
-    if (!t.account || t.account.kind !== a.kind || t.account.name !== a.name || Date.parse(t.createdAt) <= from) continue;
-    const rate = inrPer(a.currency, rates);
-    const amount = a.currency === 'INR' ? t.amount : t.currency === a.currency ? t.foreignAmount : rate ? t.amount / rate : null;
-    if (amount === null) continue;
-    const moneyIn = kindOf.get(t.categoryId) === 'income';
-    change += (moneyIn ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
+    if (Date.parse(t.createdAt) <= from) continue;
+    const c = txnEffect(a, t, kindOf, rates);
+    if (c === null) continue;
+    change += c;
     count++;
   }
-  const is = (x: { kind: string; name: string }) => x.kind === a.kind && x.name === a.name;
   for (const t of transfers) {
-    if (Date.parse(t.createdAt) <= from || (!is(t.from) && !is(t.to))) continue;
-    const rate = inrPer(a.currency, rates);
-    const amount = a.currency === 'INR' ? t.amount : rate ? t.amount / rate : null;
-    if (amount === null) continue;
-    change += (is(t.to) ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
+    if (Date.parse(t.createdAt) <= from) continue;
+    const c = transferEffect(a, t, rates);
+    if (c === null) continue;
+    change += c;
     count++;
   }
   return { change: r2(change), count };
+}
+
+type AccountSide = Pick<StoredBudgetAccount, 'kind' | 'name' | 'currency'>;
+
+/** How one transaction moves an account's balance, in the account's currency; null when it isn't on this account. */
+export function txnEffect(a: AccountSide, t: BudgetTransaction, kindOf: Map<number, 'income' | 'expense'>, rates: InrRates | null): number | null {
+  if (!t.account || t.account.kind !== a.kind || t.account.name !== a.name) return null;
+  const rate = inrPer(a.currency, rates);
+  const amount = a.currency === 'INR' ? t.amount : t.currency === a.currency ? t.foreignAmount : rate ? t.amount / rate : null;
+  if (amount === null) return null;
+  const moneyIn = kindOf.get(t.categoryId) === 'income';
+  return (moneyIn ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
+}
+
+/** How one transfer moves an account's balance (paying a card lowers what it owes); null when it doesn't touch it. */
+export function transferEffect(a: AccountSide, t: BudgetTransfer, rates: InrRates | null): number | null {
+  const is = (x: { kind: string; name: string }) => x.kind === a.kind && x.name === a.name;
+  if (!is(t.from) && !is(t.to)) return null;
+  const rate = inrPer(a.currency, rates);
+  const amount = a.currency === 'INR' ? t.amount : rate ? t.amount / rate : null;
+  if (amount === null) return null;
+  return (is(t.to) ? 1 : -1) * (a.kind === 'credit_card' ? -1 : 1) * amount;
+}
+
+export type BudgetEntry = { type: 'transaction'; entry: BudgetTransaction } | { type: 'transfer'; entry: BudgetTransfer };
+
+/**
+ * A typed balance takes in everything recorded before it, so editing or deleting one of those entries wouldn't move
+ * it. This moves it by the difference instead: correct an old ₹100 to ₹150 and the account moves by ₹50. Entries
+ * recorded after the balance already count as they are. Each account touched is set to its new figure as of now.
+ */
+export async function keepTypedBalances(repo: UserRepository, before: BudgetEntry, after: BudgetEntry | null, rates: InrRates | null) {
+  const [accounts, { categories }] = await Promise.all([repo.listBudgetAccounts(), repo.getBudgetPlan()]);
+  const kindOf = new Map(categories.map((c) => [c.id, c.kind] as [number, 'income' | 'expense']));
+  const effect = (a: AccountSide, e: BudgetEntry | null) =>
+    !e ? 0 : (e.type === 'transaction' ? txnEffect(a, e.entry, kindOf, rates) : transferEffect(a, e.entry, rates)) ?? 0;
+  for (const a of accounts) {
+    if (a.balance === null || !a.balanceUpdatedAt || Date.parse(before.entry.createdAt) > Date.parse(a.balanceUpdatedAt)) continue;
+    const delta = r2(effect(a, after) - effect(a, before));
+    if (!delta) continue;
+    const [recent, recentTransfers] = await Promise.all([
+      repo.listBudgetTransactionsCreatedAfter(a.balanceUpdatedAt), repo.listBudgetTransfersCreatedAfter(a.balanceUpdatedAt),
+    ]);
+    const now = r2(a.balance + sinceEntered(a, recent, kindOf, rates, recentTransfers).change + delta);
+    await repo.updateBudgetAccount(a.id, { kind: a.kind, name: a.name, balance: now, currency: a.currency });
+  }
 }
 
 /**
@@ -333,6 +375,13 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
 }): BudgetRouter {
   const r = Router();
   const thisMonth = () => monthOf(today());
+  /** Rates only matter for foreign-currency accounts; skip the lookup when every account is in rupees. */
+  const ratesFor = async (repo: UserRepository) =>
+    (await repo.listBudgetAccounts()).some((a) => a.currency !== 'INR') ? (await fx?.inrRates())?.rates ?? null : null;
+  const transferById = async (repo: UserRepository, id: number) => {
+    const t = (await repo.listBudgetTransfersCreatedAfter('1970-01-01T00:00:00.000Z')).find((x) => x.id === id);
+    return t ? { ...t, from: { ...t.from }, to: { ...t.to } } : null;
+  };
   const bad = (res: Response, err: z.ZodError) => res.status(400).json({ error: { code: 'invalid', message: err.issues[0]?.message ?? 'Invalid input' } });
   const notFound = (res: Response, what = 'Budget line') => res.status(404).json({ error: { code: 'not_found', message: `${what} not found` } });
   const idOf = (req: Request) => {
@@ -570,13 +619,19 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     if (!id) return notFound(res, 'Transaction');
     const t = await checkTxn(repo, req.body, res);
     if (!t) return;
+    const before = await repo.getBudgetTransaction(id);
+    const copy = before && { ...before, account: before.account && { ...before.account } };
     const saved = await repo.updateBudgetTransaction(id, t);
+    if (copy && saved) await keepTypedBalances(repo, { type: 'transaction', entry: copy }, { type: 'transaction', entry: saved }, await ratesFor(repo));
     return saved ? res.json(saved) : notFound(res, 'Transaction');
   }));
 
   r.delete('/transactions/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
+    const before = id ? await repo.getBudgetTransaction(id) : null;
+    const copy = before && { ...before, account: before.account && { ...before.account } };
     if (!id || !(await repo.deleteBudgetTransaction(id))) return notFound(res, 'Transaction');
+    if (copy) await keepTypedBalances(repo, { type: 'transaction', entry: copy }, null, await ratesFor(repo));
     res.status(204).end();
   }));
 
@@ -666,13 +721,17 @@ export function budgetRouter({ dataSource, today = () => new Date(), fx }: {
     const id = idOf(req);
     const parsed = transferSchema.safeParse(req.body);
     if (!parsed.success) return bad(res, parsed.error);
+    const before = id ? await transferById(repo, id) : null;
     const t = id ? await repo.updateBudgetTransfer(id, parsed.data) : null;
+    if (before && t) await keepTypedBalances(repo, { type: 'transfer', entry: before }, { type: 'transfer', entry: t }, await ratesFor(repo));
     return t ? res.json(t) : notFound(res, 'Transfer');
   }));
 
   r.delete('/transfers/:id', wrap(async (req, res, repo) => {
     const id = idOf(req);
+    const before = id ? await transferById(repo, id) : null;
     if (!id || !(await repo.deleteBudgetTransfer(id))) return notFound(res, 'Transfer');
+    if (before) await keepTypedBalances(repo, { type: 'transfer', entry: before }, null, await ratesFor(repo));
     res.status(204).end();
   }));
 

@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
 import { isCurrency, monthOf, type AccountKind } from '../domain/budget.js';
 import type { UserRepository } from '../repositories/types.js';
-import { accountSchema, addBudgetLine, changeBudgetLine, checkTransaction, itemSchema, transferSchema, type BudgetRouter } from '../routes/budget.js';
+import { accountSchema, addBudgetLine, changeBudgetLine, checkTransaction, itemSchema, keepTypedBalances, transferSchema, type BudgetRouter } from '../routes/budget.js';
 import type { GoalResult, GoalWriter } from '../routes/goals.js';
 import { manualInvestmentSchema, withLivePrice } from '../routes/manualInvestments.js';
 import type { ManualInvestment } from '../domain/manual.js';
@@ -503,8 +503,11 @@ function toolbox(
           ...(i.account !== undefined && { account: i.account && (await knownAccount(i.account, true)) }),
           ...(i.description !== undefined && { description: i.description }),
         });
+        const snapshot = { ...before, account: before.account && { ...before.account } };
         const saved = await repo.updateBudgetTransaction(i.id, t as Parameters<UserRepository['updateBudgetTransaction']>[1]);
         if (!saved) throw new ToolError(`No transaction ${i.id}`);
+        // An entry from before a typed balance moves that balance by the difference, as an edit on the page does.
+        await keepTypedBalances(repo, { type: 'transaction', entry: snapshot }, { type: 'transaction', entry: saved }, null);
         changes.push({ summary: `Changed to ${await describe(saved)}`, undo: { method: 'PUT', path: `/budget/transactions/${i.id}`, body: original } });
         return saved;
       }
@@ -514,7 +517,9 @@ function toolbox(
         if (!before) throw new ToolError(`No transaction ${id}`);
         const original = txnBody(before);
         const summary = `Deleted ${await describe(before)}`;
+        const snapshot = { ...before, account: before.account && { ...before.account } };
         if (!(await repo.deleteBudgetTransaction(id))) throw new ToolError(`No transaction ${id}`);
+        await keepTypedBalances(repo, { type: 'transaction', entry: snapshot }, null, null);
         changes.push({ summary, undo: { method: 'POST', path: '/budget/transactions', body: original } });
         return { deleted: id };
       }
