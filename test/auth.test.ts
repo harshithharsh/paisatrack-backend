@@ -57,6 +57,29 @@ describe('login', () => {
     expect(secure.headers['set-cookie'][0]).toMatch(/HttpOnly; Secure; SameSite=Lax/);
   });
 
+  it('lets the web app on its own subdomain call the API with its session cookie, and no other site', async () => {
+    const web = 'https://paisatrack.example.com';
+    const { app } = make({ FRONTEND_URL: web, BACKEND_URL: 'https://api-paisatrack.example.com' });
+    const at = (r: request.Test) => r.set('Host', 'api-paisatrack.example.com');
+    // The browser's preflight for a JSON POST from the web app is allowed, with credentials.
+    const pre = await at(request(app).options('/api/auth/setup')).set('Origin', web)
+      .set('Access-Control-Request-Method', 'POST').set('Access-Control-Request-Headers', 'content-type');
+    expect(pre.status).toBe(204);
+    expect(pre.headers['access-control-allow-origin']).toBe(web);
+    expect(pre.headers['access-control-allow-credentials']).toBe('true');
+    // Signing in from the web app sets a Secure cookie for the API's host, which the browser sends back.
+    const setup = await at(request(app).post('/api/auth/setup')).set('Origin', web).send({ name: 'Harshith', password: SECRET });
+    expect(setup.headers['access-control-allow-origin']).toBe(web);
+    expect(setup.headers['access-control-allow-credentials']).toBe('true');
+    expect(setup.headers['set-cookie'][0]).toMatch(/HttpOnly; Secure; SameSite=Lax; Path=\//);
+    expect(setup.headers['set-cookie'][0]).not.toMatch(/Domain=/);
+    const me = await at(request(app).get('/api/auth/me')).set('Origin', web).set('Cookie', cookieFrom(setup));
+    expect(me.body.authenticated).toBe(true);
+    // Another site is told only the web app's origin may read: its browser blocks the answer.
+    const other = await at(request(app).get('/api/auth/me')).set('Origin', 'https://evil.example.net');
+    expect(other.headers['access-control-allow-origin']).toBe(web);
+  });
+
   it('lets the owner from before emails log in with the password alone, logs out, and locks after repeated wrong passwords', async () => {
     const { app } = make();
     const first = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET }));
