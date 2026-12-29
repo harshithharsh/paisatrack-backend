@@ -1,6 +1,7 @@
 import cors from 'cors';
 import express from 'express';
 import type { Config } from './config.js';
+import { logger } from './logger.js';
 import { IndmoneyMcpSource } from './mcp/indmoneySource.js';
 import { MockSource } from './mcp/mockSource.js';
 import type { PortfolioSource } from './mcp/types.js';
@@ -58,10 +59,17 @@ export function createApp(
   });
   const app = express();
   app.disable('x-powered-by');
-  // Behind a reverse proxy on this machine (nginx in production, the phone dev proxy here), take the client's
-  // address from X-Forwarded-For so sign-in lockouts apply per person, not to everyone at once.
-  // Only a proxy on loopback is trusted: a client elsewhere can't fake its address with that header.
-  app.set('trust proxy', 'loopback');
+  // Take the visitor's address from X-Forwarded-For, believing only the proxies TRUST_PROXY names, so sign-in
+  // lockouts apply per person, not to everyone at once. The default trusts a proxy on this machine only (nginx in
+  // production, the phone dev proxy here): a client elsewhere can't fake its address with that header.
+  app.set('trust proxy', config.TRUST_PROXY);
+  // To find the right TRUST_PROXY behind a host's proxies: with LOG_LEVEL=debug, call /api/health from outside with
+  // no X-Forwarded-For of your own. The count logged is the number of proxies in front of the API.
+  app.use('/api/health', (req, _res, next) => {
+    const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',').filter((a) => a.trim()).length;
+    logger.debug('Health check: proxies in front of the API', { forwardedAddresses: forwarded, trustProxy: config.TRUST_PROXY });
+    next();
+  });
   // Basic hardening headers on every response (no sniffing, no framing, no referrer leaks; HTTPS-only once hosted).
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');

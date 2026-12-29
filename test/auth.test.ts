@@ -197,6 +197,28 @@ describe('sign-up', () => {
     expect(repo.users).toHaveLength(2);
   });
 
+  it('behind a CDN and the host’s proxy (TRUST_PROXY=2), locks out the guesser by their real address, however they fake it', async () => {
+    const { app, repo } = await withOwner({ INVITE_CODE: INVITE, TRUST_PROXY: '2' });
+    // Each request arrives as: what the visitor claims, then their real address, then the CDN's (added by the host's proxy).
+    for (let i = 0; i < 5; i++) {
+      await request(app).post('/api/auth/signup').set('X-Forwarded-For', `10.9.9.${i}, 203.0.113.5, 192.0.2.10`).send({ ...person, inviteCode: `guess-${i}-guess` });
+    }
+    expect((await request(app).post('/api/auth/signup').set('X-Forwarded-For', '10.9.9.99, 203.0.113.5, 192.0.2.10').send(person)).status).toBe(429);
+    // Someone else through the same CDN is not locked out.
+    expect((await request(app).post('/api/auth/signup').set('X-Forwarded-For', '198.51.100.9, 192.0.2.10').send(person)).status).toBe(201);
+    expect(repo.users).toHaveLength(2);
+  });
+
+  it('refuses TRUST_PROXY=true and out-of-range proxy counts, and reads the other forms', () => {
+    const trust = (v: string) => loadConfig({ TRUST_PROXY: v } as NodeJS.ProcessEnv).TRUST_PROXY;
+    expect(() => trust('true')).toThrow(/fake their address/);
+    expect(() => trust('11')).toThrow(/0 to 10/);
+    expect(trust('')).toBe('loopback');
+    expect(trust('2')).toBe(2);
+    expect(trust('false')).toBe(false);
+    expect(trust('loopback, 10.0.0.0/8')).toBe('loopback, 10.0.0.0/8');
+  });
+
 describe('changing your name', () => {
   it('renames only the signed-in person, checks the name, and needs a session', async () => {
     const { app, repo } = make({ OPEN_SIGNUP: 'true' });

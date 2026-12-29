@@ -32,6 +32,18 @@ const schema = z.object({
   OWNER_EMAIL: z.preprocess(emptyToUndefined, z.string().email().optional()),
   /** Google OAuth client IDs (iOS and web), comma-separated. Unset = Google sign-in is off. Public identifiers, not secrets. */
   GOOGLE_CLIENT_IDS: z.preprocess(emptyToUndefined, z.string().optional()),
+  /**
+   * Which proxies in front of the API to believe about the visitor's address (X-Forwarded-For), so sign-in lockouts
+   * apply per person. `loopback` (default) = a proxy on this machine, such as nginx. A number = that many proxies in
+   * front of the API, e.g. `2` for a CDN plus the host's own proxy. Or a comma-separated list of proxy addresses or
+   * subnets. Too low and everyone shares one lockout; too high and a visitor can fake their address.
+   */
+  TRUST_PROXY: z
+    .preprocess(emptyToUndefined, z.string().default('loopback'))
+    .transform((v) => v.trim())
+    .refine((v) => v !== 'true', 'TRUST_PROXY=true would let any visitor fake their address: give the number of proxies instead')
+    .transform((v): number | string | false => (v === 'false' ? false : /^\d+$/.test(v) ? Number(v) : v))
+    .refine((v) => typeof v !== 'number' || v <= 10, 'TRUST_PROXY must be a number of proxies from 0 to 10'),
   /** true = anyone can create an account, no invite code. Each account still sees only its own data. */
   OPEN_SIGNUP: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).default('false')).transform((v) => v === 'true'),
 });
