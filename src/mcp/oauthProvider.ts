@@ -7,6 +7,7 @@ import type {
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { SecretStore } from '../repositories/types.js';
 import type { SecretBox } from '../security/crypto.js';
+import { logger } from '../logger.js';
 
 export const OAUTH_KEYS = {
   client: 'indmoney.client',
@@ -47,9 +48,21 @@ export class PersistentOAuthProvider implements OAuthClientProvider {
     };
   }
 
+  /**
+   * Reads one stored value. A value that can't be decrypted (sealed with a different TOKEN_ENCRYPTION_KEY, as after
+   * copying a database to another server) or isn't valid JSON is deleted and treated as missing, so the person is
+   * asked to sign in to INDmoney again instead of getting an error.
+   */
   private async read<T>(key: string): Promise<T | undefined> {
     const sealed = await this.repo.getSecret(key);
-    return sealed ? (JSON.parse(this.box.decrypt(sealed)) as T) : undefined;
+    if (!sealed) return undefined;
+    try {
+      return JSON.parse(this.box.decrypt(sealed)) as T;
+    } catch {
+      logger.warn('Stored INDmoney sign-in data could not be read; it was removed and a new sign-in is needed', { key });
+      await this.repo.deleteSecrets([key]);
+      return undefined;
+    }
   }
 
   private async write(key: string, value: unknown) {
