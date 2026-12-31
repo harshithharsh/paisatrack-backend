@@ -125,8 +125,8 @@ describe('POST /api/auth/google', () => {
     expect(repo.users[1]).toMatchObject({ email: 'asha@example.com', googleSub: 'g-asha' });
     // Next time no invite code is needed.
     expect((await request(app).post('/api/auth/google').send({ idToken })).body).toMatchObject({ authenticated: true, isOwner: false });
-    // Owner-only routes stay owner-only.
-    expect((await request(app).post('/api/sync/refresh').set('Cookie', cookieFrom(made))).status).toBe(403);
+    // Upstox stays the owner's.
+    expect((await request(app).post('/api/connections/upstox/sync-once').set('Cookie', cookieFrom(made))).status).toBe(403);
   });
 
   it('refuses new people when sign-up is closed', async () => {

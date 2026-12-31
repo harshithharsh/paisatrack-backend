@@ -19,19 +19,25 @@ export interface ApiDeps {
   config: Config;
   /** Only for the health check. Routes read data through the signed-in user's repository. */
   db: Pick<Repository, 'ping'>;
-  source: PortfolioSource;
-  sync: SyncService;
+  /** The INDmoney connection of one person. */
+  sourceFor: (userId: number) => PortfolioSource;
+  dataSource: PortfolioSource['dataSource'];
+  /** Each person's own sync. */
+  syncs: { for(userId: number): SyncService };
   upstox: UpstoxClient;
 }
 
 const wrap = userRoute;
 
 const NO_DATA_OWNER = 'No data has been synced yet. Connect INDmoney and press Refresh Data.';
-const NO_DATA_USER = 'Nothing here yet. Add an investment or a debt to get started.';
+const NO_DATA_USER = 'Nothing here yet. Connect INDmoney in Settings and press Refresh Data, or add an investment or a debt by hand.';
 const noData = (repo: UserRepository) => (repo.userId === OWNER_ID ? NO_DATA_OWNER : NO_DATA_USER);
 
-export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router {
+export function apiRouter({ config, db, sourceFor, dataSource, syncs, upstox }: ApiDeps): Router {
   const r = Router();
+  // Each request uses the signed-in person's own INDmoney connection and sync.
+  const sourceOf = (repo: UserRepository) => sourceFor(repo.userId);
+  const syncOf = (repo: UserRepository) => syncs.for(repo.userId);
 
   r.get('/health', (_req, res, next) => {
     db.ping().then((up) => {
@@ -39,18 +45,18 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     }).catch(next);
   });
 
-  // INDmoney and Upstox are linked for the owner's account only; everyone else adds their own entries by hand.
-  r.use(['/connections', '/sync'], ownerOnly);
+  // Everyone connects their own INDmoney account. Upstox uses the owner's personal token, so it stays the owner's.
+  r.use('/connections/upstox', ownerOnly);
 
   // Summary, holdings and allocation merge the latest INDmoney sync with manual investments.
   r.get('/dashboard/summary', wrap(async (_req, res, repo) => {
-    const view = await portfolioView(repo, source.dataSource);
+    const view = await portfolioView(repo, dataSource);
     // Bank and cash balances alone are enough for a net worth, even before any investment is added.
-    if (!view.available && !view.summary.accounts) return res.json({ available: false, reason: noData(repo), dataSource: source.dataSource });
-    const run = await repo.lastSuccessfulSync(source.dataSource);
+    if (!view.available && !view.summary.accounts) return res.json({ available: false, reason: noData(repo), dataSource: dataSource });
+    const run = await repo.lastSuccessfulSync(dataSource);
     res.json({
       available: true,
-      dataSource: source.dataSource,
+      dataSource: dataSource,
       asOf: view.snapshot?.capturedAt ?? null,
       summary: view.summary,
       notes: run?.warnings ?? [],
@@ -58,9 +64,9 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   }));
 
   r.get('/portfolio/holdings', wrap(async (_req, res, repo) => {
-    const view = await portfolioView(repo, source.dataSource);
-    if (!view.available) return res.json({ available: false, reason: noData(repo), dataSource: source.dataSource, holdings: [] });
-    res.json({ available: true, dataSource: source.dataSource, asOf: view.snapshot?.capturedAt ?? null, holdings: view.holdings });
+    const view = await portfolioView(repo, dataSource);
+    if (!view.available) return res.json({ available: false, reason: noData(repo), dataSource: dataSource, holdings: [] });
+    res.json({ available: true, dataSource: dataSource, asOf: view.snapshot?.capturedAt ?? null, holdings: view.holdings });
   }));
 
   /** Synced holdings PaisaTrack leaves out (they stay in INDmoney). Add or remove by name and account. */
@@ -93,12 +99,12 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   }));
 
   r.get('/portfolio/allocation', wrap(async (_req, res, repo) => {
-    const view = await portfolioView(repo, source.dataSource);
-    if (!view.available) return res.json({ available: false, reason: noData(repo), dataSource: source.dataSource, allocation: [] });
+    const view = await portfolioView(repo, dataSource);
+    if (!view.available) return res.json({ available: false, reason: noData(repo), dataSource: dataSource, allocation: [] });
     res.json({
       available: view.allocation.length > 0,
       reason: view.allocation.length ? undefined : 'No holdings with an INR current value to allocate.',
-      dataSource: source.dataSource,
+      dataSource: dataSource,
       asOf: view.snapshot?.capturedAt ?? null,
       basis: 'Share of total current value across INR holdings that report a current value.',
       allocation: view.allocation,
@@ -107,7 +113,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
 
   // INDmoney's reported liabilities plus debts the user added by hand.
   r.get('/portfolio/liabilities', wrap(async (_req, res, repo) => {
-    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
+    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
     const [statuses, edits] = await Promise.all([loanStatuses(repo), loanEdits(repo)]);
     // Your edits (loan amount, type, interest, and a synced loan's outstanding) apply before any total.
     const reported = snap?.liabilities ? editReport(snap.liabilities, edits).report : null;
@@ -121,7 +127,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
       return res.json({
         available: false,
         reason: snap ? 'INDmoney did not return liabilities in the last sync. Press Refresh Data, or add your own.' : noData(repo),
-        dataSource: source.dataSource,
+        dataSource: dataSource,
         asOf: snap?.capturedAt ?? null,
         items: [],
       });
@@ -134,7 +140,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     const loanAmounts = items.filter((l) => l.kind !== 'credit_card').map((l) => (l as { loanAmount?: number | null }).loanAmount);
     res.json({
       available: true,
-      dataSource: source.dataSource,
+      dataSource: dataSource,
       asOf: snap?.capturedAt ?? null,
       source: 'reported_by_indmoney',
       currency: 'INR',
@@ -162,7 +168,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
       return res.status(400).json({ error: { code: 'invalid', message: parsed.error.issues[0]?.message ?? 'Check the loan details' } });
     }
     const { key, ...change } = parsed.data;
-    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(source.dataSource), repo.listManualLiabilities()]);
+    const [snap, manualRows] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
     const loans = [
       ...(snap?.liabilities?.items ?? []).filter((l) => l.kind === 'loan'),
       ...manualRows.filter((m) => m.kind === 'loan').map(manualToLiability),
@@ -188,10 +194,10 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   }));
 
   r.get('/portfolio/performance', wrap(async (_req, res, repo) => {
-    const points = await repo.performanceHistory(source.dataSource);
+    const points = await repo.performanceHistory(dataSource);
     res.json({
       available: points.length >= 2,
-      dataSource: source.dataSource,
+      dataSource: dataSource,
       source: 'local_sync_history',
       reason:
         points.length >= 2
@@ -204,11 +210,11 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
 
   r.get('/connections/indmoney', wrap(async (_req, res, repo) => {
     const [authorized, latest, lastOk] = await Promise.all([
-      source.isAuthorized().catch(() => false),
-      repo.latestSyncRun(source.dataSource),
-      repo.lastSuccessfulSync(source.dataSource),
+      sourceOf(repo).isAuthorized().catch(() => false),
+      repo.latestSyncRun(dataSource),
+      repo.lastSuccessfulSync(dataSource),
     ]);
-    const method = source.authMethod();
+    const method = sourceOf(repo).authMethod();
     const missingConfig = missingLiveConfig(config);
     let status: string;
     if (method === 'mock') status = 'mock';
@@ -218,17 +224,17 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     else if (!latest) status = 'authorized';
     else status = 'connected';
 
-    const tools = sync.lastKnownTools.length ? sync.lastKnownTools : (latest?.tools ?? []);
+    const tools = syncOf(repo).lastKnownTools.length ? syncOf(repo).lastKnownTools : (latest?.tools ?? []);
     res.json({
       provider: 'INDmoney MCP',
-      dataSource: source.dataSource,
+      dataSource: dataSource,
       mode: config.INDMONEY_MODE,
-      serverUrl: source.serverUrl,
+      serverUrl: sourceOf(repo).serverUrl,
       authMethod: method,
       scopes: config.INDMONEY_SCOPES.split(/\s+/),
       status,
       authorized,
-      syncInProgress: sync.isRunning,
+      syncInProgress: syncOf(repo).isRunning,
       missingConfig,
       lastSync: latest && {
         id: latest.id,
@@ -247,8 +253,8 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   r.post('/connections/indmoney/test', wrap(async (_req, res, repo) => {
     const started = Date.now();
     try {
-      const tools = await source.listTools();
-      sync.lastKnownTools = tools;
+      const tools = await sourceOf(repo).listTools();
+      syncOf(repo).lastKnownTools = tools;
       res.json({ ok: true, latencyMs: Date.now() - started, toolCount: tools.length, tools });
     } catch (err) {
       res.status(err instanceof AuthorizationRequiredError ? 401 : 502).json({
@@ -260,7 +266,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   }));
 
   r.post('/connections/indmoney/authorize', wrap(async (_req, res, repo) => {
-    res.json(await source.startAuthorization());
+    res.json(await sourceOf(repo).startAuthorization());
   }));
 
   r.get('/connections/indmoney/callback', wrap(async (req, res, repo) => {
@@ -269,7 +275,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     try {
       if (error) throw new Error(`INDmoney returned: ${error}`);
       if (!code) throw new Error('Missing authorization code');
-      await source.completeAuthorization(code, state);
+      await sourceOf(repo).completeAuthorization(code, state);
       target.searchParams.set('auth', 'success');
     } catch (err) {
       logger.warn('INDmoney authorization failed', { error: safeMessage(err) });
@@ -280,13 +286,13 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
   }));
 
   r.post('/connections/indmoney/disconnect', wrap(async (_req, res, repo) => {
-    await source.disconnect();
-    sync.lastKnownTools = [];
+    await sourceOf(repo).disconnect();
+    syncOf(repo).lastKnownTools = [];
     res.json({ ok: true });
   }));
 
   r.get('/connections/upstox', wrap(async (_req, res, repo) => {
-    const [lastOk, snapshot] = await Promise.all([repo.lastSuccessfulSync(source.dataSource), repo.latestUpstoxSnapshot()]);
+    const [lastOk, snapshot] = await Promise.all([repo.lastSuccessfulSync(dataSource), repo.latestUpstoxSnapshot()]);
     const last = lastOk?.report?.upstox ?? null;
     res.json({
       provider: 'Upstox',
@@ -314,7 +320,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
     const saved = await repo.saveUpstoxSnapshot(rows);
     let refreshed = false;
     try {
-      refreshed = (await sync.refresh()).status !== 'failed';
+      refreshed = (await syncOf(repo).refresh()).status !== 'failed';
     } catch (err) {
       if (!(err instanceof SyncInProgressError)) throw err;
     }
@@ -338,7 +344,7 @@ export function apiRouter({ config, db, source, sync, upstox }: ApiDeps): Router
 
   r.post('/sync/refresh', wrap(async (_req, res, repo) => {
     try {
-      const run = await sync.refresh();
+      const run = await syncOf(repo).refresh();
       res.status(run.status === 'failed' ? 502 : 200).json({
         ok: run.status !== 'failed',
         sync: { id: run.id, status: run.status, error: run.error, warnings: run.warnings, finishedAt: run.finishedAt },

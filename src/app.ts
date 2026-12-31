@@ -27,16 +27,28 @@ import { createAuth } from './security/auth.js';
 import { createGoogleVerifier, type GoogleVerifier } from './security/google.js';
 import { hostCheck } from './security/hostCheck.js';
 import { SecretBox } from './security/crypto.js';
-import { SyncService } from './services/syncService.js';
+import { SyncRegistry, SyncService } from './services/syncService.js';
 
-export function createSource(config: Config, repo: Repository): PortfolioSource {
-  return config.INDMONEY_MODE === 'mock' ? new MockSource() : new IndmoneyMcpSource(config, repo);
+/** Gives the INDmoney connection of one person. */
+export type SourceFor = (userId: number) => PortfolioSource;
+
+/**
+ * Everyone connects their own INDmoney account: each person's connection reads and writes only their own sign-in.
+ * The owner's connection may also use INDMONEY_ACCESS_TOKEN, which is the owner's personal token.
+ */
+export function createSource(config: Config, repo: Repository): SourceFor {
+  if (config.INDMONEY_MODE === 'mock') {
+    const mock = new MockSource();
+    return () => mock;
+  }
+  return (userId) => new IndmoneyMcpSource(config, repo, repo.forUser(userId), { useAccessToken: userId === OWNER_ID });
 }
 
 export function createApp(
   config: Config,
   repo: Repository,
-  source: PortfolioSource = createSource(config, repo),
+  /** One source for everybody (the tests' fakes), or the INDmoney connection of each person (the default). */
+  source: PortfolioSource | SourceFor = createSource(config, repo),
   options: {
     today?: () => string; upstox?: UpstoxClient; fx?: FxService;
     /** Claude client for the assistant (tests pass a fake). */
@@ -51,12 +63,14 @@ export function createApp(
   } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
-  // Syncs belong to the owner: INDmoney and Upstox are linked for that account only.
-  const sync = new SyncService(source, repo.forUser(OWNER_ID), {
+  const sourceFor: SourceFor = typeof source === 'function' ? source : () => source;
+  const dataSource = sourceFor(OWNER_ID).dataSource;
+  // Each person's sync uses their own INDmoney connection and writes only to their own data. Upstox stays the owner's.
+  const syncs = new SyncRegistry((userId) => new SyncService(sourceFor(userId), repo.forUser(userId), {
     defaultCurrency: config.DEFAULT_CURRENCY,
     storeRawPayloads: config.STORE_RAW_PAYLOADS,
-    upstox,
-  });
+    upstox: userId === OWNER_ID ? upstox : undefined,
+  }));
   const app = express();
   app.disable('x-powered-by');
   // Take the visitor's address from X-Forwarded-For, believing only the proxies TRUST_PROXY names, so sign-in
@@ -107,9 +121,9 @@ export function createApp(
   app.use('/api/rewards', rewardsRouter(options.today));
   app.use('/api/recurring', recurringRouter(options.today));
   const fx = options.fx ?? createFxService();
-  const budget = budgetRouter({ dataSource: source.dataSource, fx });
+  const budget = budgetRouter({ dataSource: dataSource, fx });
   app.use('/api/budget', budget);
-  app.use('/api/strength', strengthRouter({ dataSource: source.dataSource, fx, today: options.today }));
+  app.use('/api/strength', strengthRouter({ dataSource: dataSource, fx, today: options.today }));
   // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
   let box: SecretBox | undefined;
   try {
@@ -117,13 +131,13 @@ export function createApp(
   } catch {
     box = undefined;
   }
-  const goals = goalsRouter({ dataSource: source.dataSource, today: options.today });
+  const goals = goalsRouter({ dataSource: dataSource, today: options.today });
   app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box, repo.forUser(OWNER_ID)));
-  app.use('/api/assistant', assistantRouter({ budget, dataSource: source.dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box, owner: repo.forUser(OWNER_ID), goals: goals.writer, prices }));
+  app.use('/api/assistant', assistantRouter({ budget, dataSource: dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box, owner: repo.forUser(OWNER_ID), goals: goals.writer, prices }));
   app.use('/api/goals', goals);
   app.use('/api/account', accountRouter());
-  app.use('/api', apiRouter({ config, db: repo, source, sync, upstox }));
+  app.use('/api', apiRouter({ config, db: repo, sourceFor, dataSource, syncs, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
   app.use(errorHandler);
-  return { app, sync, source, prices };
+  return { app, syncs, sourceFor, dataSource, prices };
 }

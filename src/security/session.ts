@@ -24,7 +24,7 @@ export const isOwner = (req: Request) => req.userId === OWNER_ID;
 /** For the INDmoney and Upstox routes: only the owner's account may use them. */
 export const ownerOnly: RequestHandler = (req, res, next) => {
   if (isOwner(req)) return next();
-  res.status(403).json({ error: { code: 'owner_only', message: 'Linking INDmoney or Upstox isn’t available for your account yet. You can add investments and debts by hand.' } });
+  res.status(403).json({ error: { code: 'owner_only', message: 'Upstox is linked for the owner’s account only. You can connect your own INDmoney account in Settings, or add investments and debts by hand.' } });
 };
 
 type UserHandler = (req: Request, res: Response, repo: UserRepository) => Promise<unknown>;

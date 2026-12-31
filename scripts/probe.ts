@@ -6,6 +6,7 @@
  */
 import { loadConfig } from '../src/config.js';
 import { createPool } from '../src/db/pool.js';
+import { OWNER_ID } from '../src/repositories/types.js';
 import { PgRepository } from '../src/repositories/pgRepository.js';
 import { IndmoneyMcpSource } from '../src/mcp/indmoneySource.js';
 
@@ -13,7 +14,9 @@ const [tool, ...kv] = process.argv.slice(2);
 const args = Object.fromEntries(kv.map((p) => p.split('=')));
 const config = loadConfig();
 const pool = createPool(config.DATABASE_URL);
-const source = new IndmoneyMcpSource(config, new PgRepository(pool));
+const repo = new PgRepository(pool);
+// The owner's INDmoney connection (the probe is a developer tool for the owner's account).
+const source = new IndmoneyMcpSource(config, repo, repo.forUser(OWNER_ID), { useAccessToken: true });
 
 function shape(v: unknown, depth = 0): unknown {
   if (depth > 6) return '…';

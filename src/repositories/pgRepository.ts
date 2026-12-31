@@ -205,6 +205,11 @@ export class PgRepository implements Repository {
     return rows.map((r) => Number(r.user_id));
   }
 
+  async usersWithIndmoneySignIn() {
+    const { rows } = await this.pool.query(`SELECT user_id FROM user_secrets WHERE key = 'indmoney.tokens' ORDER BY user_id`);
+    return rows.map((r) => Number(r.user_id));
+  }
+
   forUser(userId: number): UserRepository {
     return new PgUserRepository(this.pool, userId);
   }
@@ -296,7 +301,7 @@ export class PgRepository implements Repository {
     // Children before parents; all in one transaction so an account is never left half-deleted.
     const tables = ['reward_entries', 'reward_programs', 'budget_transfers', 'budget_transactions', 'budget_items', 'budget_categories', 'budget_accounts',
       'goals', 'holdings', 'raw_payloads', 'portfolio_snapshots', 'sync_runs', 'upstox_snapshots', 'manual_investments',
-      'manual_liabilities', 'user_settings', 'sessions'];
+      'manual_liabilities', 'user_settings', 'user_secrets', 'sessions'];
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -336,6 +341,23 @@ class PgUserRepository implements UserRepository {
 
   async deleteSettings(keys: string[]) {
     await this.pool.query('DELETE FROM user_settings WHERE user_id = $1 AND key = ANY($2)', [this.uid, keys]);
+  }
+
+  async getSecret(key: string) {
+    const { rows } = await this.pool.query('SELECT value FROM user_secrets WHERE user_id = $1 AND key = $2', [this.uid, key]);
+    return rows[0]?.value ?? null;
+  }
+
+  async setSecret(key: string, value: string) {
+    await this.pool.query(
+      `INSERT INTO user_secrets (user_id, key, value) VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [this.uid, key, value],
+    );
+  }
+
+  async deleteSecrets(keys: string[]) {
+    await this.pool.query('DELETE FROM user_secrets WHERE user_id = $1 AND key = ANY($2)', [this.uid, keys]);
   }
 
   async saveUpstoxSnapshot(rows: unknown[]) {

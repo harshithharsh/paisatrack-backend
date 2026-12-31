@@ -75,21 +75,30 @@ export function extractPayload(result: { content?: unknown; structuredContent?: 
   return { payload: parsed.length === 1 ? parsed[0] : parsed, error: null };
 }
 
+/**
+ * One person's INDmoney connection. `userStore` holds their own sign-in; `appStore` holds the app's registration with
+ * INDmoney, shared by everyone. INDMONEY_ACCESS_TOKEN is the owner's personal token, so it is used only when
+ * `useAccessToken` is set (the owner's connection): anyone else signs in with their own INDmoney account.
+ */
 export class IndmoneyMcpSource implements PortfolioSource {
   readonly dataSource = 'indmoney' as const;
   readonly serverUrl: string;
   private readonly box: SecretBox | null;
+  private readonly accessToken: string | undefined;
 
   constructor(
     private readonly config: Config,
-    private readonly repo: SecretStore,
+    private readonly appStore: SecretStore,
+    private readonly userStore: SecretStore,
+    options: { useAccessToken: boolean },
   ) {
     this.serverUrl = config.INDMONEY_MCP_URL;
     this.box = config.TOKEN_ENCRYPTION_KEY ? new SecretBox(config.TOKEN_ENCRYPTION_KEY) : null;
+    this.accessToken = options.useAccessToken ? config.INDMONEY_ACCESS_TOKEN : undefined;
   }
 
   authMethod(): AuthMethod {
-    if (this.config.INDMONEY_ACCESS_TOKEN) return 'static_token';
+    if (this.accessToken) return 'static_token';
     return this.box ? 'oauth' : 'not_configured';
   }
 
@@ -98,17 +107,17 @@ export class IndmoneyMcpSource implements PortfolioSource {
       throw new NotConfiguredError('TOKEN_ENCRYPTION_KEY is not set. Add it to backend/.env to enable INDmoney sign-in.');
     }
     const callback = new URL('/api/connections/indmoney/callback', this.config.BACKEND_URL).toString();
-    return new PersistentOAuthProvider(this.repo, this.box, callback, this.config.INDMONEY_SCOPES);
+    return new PersistentOAuthProvider(this.userStore, this.appStore, this.box, callback, this.config.INDMONEY_SCOPES);
   }
 
   async isAuthorized() {
-    if (this.config.INDMONEY_ACCESS_TOKEN) return true;
+    if (this.accessToken) return true;
     if (!this.box) return false;
     return (await this.provider().tokens()) !== undefined;
   }
 
   async startAuthorization() {
-    if (this.config.INDMONEY_ACCESS_TOKEN) return { authorized: true as const };
+    if (this.accessToken) return { authorized: true as const };
     const provider = this.provider();
     const result = await auth(provider, { serverUrl: this.serverUrl, scope: this.config.INDMONEY_SCOPES });
     if (result === 'AUTHORIZED') return { authorized: true as const };
@@ -125,7 +134,7 @@ export class IndmoneyMcpSource implements PortfolioSource {
       authorizationCode: code,
       scope: this.config.INDMONEY_SCOPES,
     });
-    await this.repo.deleteSecrets([OAUTH_KEYS.state, OAUTH_KEYS.verifier]);
+    await this.userStore.deleteSecrets([OAUTH_KEYS.state, OAUTH_KEYS.verifier]);
     if (result !== 'AUTHORIZED') throw new Error('INDmoney did not issue a token');
     logger.info('INDmoney authorization completed');
   }
@@ -144,7 +153,7 @@ export class IndmoneyMcpSource implements PortfolioSource {
     const transport = new StreamableHTTPClientTransport(
       new URL(this.serverUrl),
       method === 'static_token'
-        ? { requestInit: { headers: { Authorization: `Bearer ${this.config.INDMONEY_ACCESS_TOKEN}` } } }
+        ? { requestInit: { headers: { Authorization: `Bearer ${this.accessToken}` } } }
         : { authProvider: this.provider() },
     );
     const client = new Client({ name: 'personal-finance-dashboard', version: '1.0.0' });

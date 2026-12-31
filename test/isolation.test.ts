@@ -358,34 +358,31 @@ describe.each(backends)('two users, $name', ({ make }) => {
     expect((await a.get('/settings/assistant')).body.apiKey.configured).toBe(true);
   });
 
-  it('INDmoney and Upstox are for the owner only, and a new person starts with nothing synced', async () => {
+  it('Upstox is for the owner only, and a new person starts with nothing synced', async () => {
     const { a, b } = await world();
     const ownerOnly: [string, () => Promise<request.Response>][] = [
-      ['GET /connections/indmoney', () => b.get('/connections/indmoney')],
-      ['POST /connections/indmoney/test', () => b.post('/connections/indmoney/test')],
-      ['POST /connections/indmoney/authorize', () => b.post('/connections/indmoney/authorize')],
-      ['GET /connections/indmoney/callback', () => b.get('/connections/indmoney/callback?code=x&state=y')],
-      ['POST /connections/indmoney/disconnect', () => b.post('/connections/indmoney/disconnect')],
       ['GET /connections/upstox', () => b.get('/connections/upstox')],
       ['POST /connections/upstox/sync-once', () => b.post('/connections/upstox/sync-once')],
       ['POST /connections/upstox/test', () => b.post('/connections/upstox/test')],
-      ['POST /sync/refresh', () => b.post('/sync/refresh')],
     ];
     for (const [what, attempt] of ownerOnly) {
       const res = await attempt();
       expect(res.status, what).toBe(403);
       expect(res.body.error.code, what).toBe('owner_only');
     }
+    // INDmoney is open to everyone: the guest sees their own (empty) connection.
+    expect((await b.get('/connections/indmoney')).body).toMatchObject({ status: 'mock', lastSync: null });
 
     // The owner syncs; the guest still has nothing from it.
     expect((await a.post('/sync/refresh')).body.ok).toBe(true);
     expect((await a.get('/connections/indmoney')).status).toBe(200);
     expect((await a.get('/connections/upstox')).status).toBe(200);
+    expect((await b.get('/connections/indmoney')).body.lastSync).toBeNull();
     const ownerHoldings = (await a.get('/portfolio/holdings')).body;
     expect(ownerHoldings.available).toBe(true);
     expect(ownerHoldings.holdings.length).toBeGreaterThan(0);
 
-    expect((await b.get('/dashboard/summary')).body).toMatchObject({ available: false, reason: 'Nothing here yet. Add an investment or a debt to get started.' });
+    expect((await b.get('/dashboard/summary')).body).toMatchObject({ available: false, reason: 'Nothing here yet. Connect INDmoney in Settings and press Refresh Data, or add an investment or a debt by hand.' });
     expect((await b.get('/portfolio/holdings')).body).toMatchObject({ available: false, holdings: [] });
     expect((await b.get('/portfolio/allocation')).body.allocation).toEqual([]);
     expect((await b.get('/portfolio/liabilities')).body).toMatchObject({ available: false, items: [] });

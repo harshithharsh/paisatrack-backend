@@ -67,7 +67,7 @@ export interface User {
   googleSub: string | null;
 }
 
-/** App-wide key-value secrets (the INDmoney OAuth state). Nothing personal lives here. */
+/** Key-value secrets: app-wide on Repository (the app's INDmoney registration), per person on UserRepository (their INDmoney sign-in). */
 export interface SecretStore {
   getSecret(key: string): Promise<string | null>;
   setSecret(key: string, value: string): Promise<void>;
@@ -104,10 +104,15 @@ export interface Repository extends SecretStore {
   deleteUser(id: number): Promise<boolean>;
   /** Ids of users with at least one investment linked to a market price (for the price refresher; ids only). */
   usersWithPricedInvestments(): Promise<number[]>;
+  /** Ids of users who are signed in to INDmoney (for the automatic refresh; ids only). */
+  usersWithIndmoneySignIn(): Promise<number[]>;
 }
 
-/** One user's data. Ids belonging to other users behave as if they did not exist. */
-export interface UserRepository {
+/**
+ * One user's data. Ids belonging to other users behave as if they did not exist. Its secrets (getSecret and the rest)
+ * are this user's own INDmoney sign-in, stored encrypted; nothing else can read them.
+ */
+export interface UserRepository extends SecretStore {
   readonly userId: number;
   /** This user's own settings (assistant provider, keys, notes, hidden holdings, loan statuses, the brief). */
   getSetting(key: string): Promise<string | null>;

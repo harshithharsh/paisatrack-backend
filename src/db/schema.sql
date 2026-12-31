@@ -378,3 +378,24 @@ CREATE TABLE IF NOT EXISTS budget_transfers (
   CHECK (NOT (from_kind = to_kind AND from_name = to_name))
 );
 CREATE INDEX IF NOT EXISTS budget_transfers_user_date ON budget_transfers (user_id, txn_date);
+
+-- Each person's own INDmoney sign-in (tokens, PKCE verifier, sign-in state), encrypted with TOKEN_ENCRYPTION_KEY.
+-- The app's registration with INDmoney (indmoney.client) is shared and stays in oauth_secrets.
+CREATE TABLE IF NOT EXISTS user_secrets (
+  user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key         TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, key)
+);
+-- The INDmoney sign-in from when only the owner could connect becomes the owner's. Safe to run again.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM users WHERE id = 1) THEN
+    INSERT INTO user_secrets (user_id, key, value, updated_at)
+      SELECT 1, key, value, updated_at FROM oauth_secrets
+      WHERE key IN ('indmoney.tokens', 'indmoney.code_verifier', 'indmoney.state', 'indmoney.discovery')
+      ON CONFLICT DO NOTHING;
+    DELETE FROM oauth_secrets WHERE key IN ('indmoney.tokens', 'indmoney.code_verifier', 'indmoney.state', 'indmoney.discovery');
+  END IF;
+END $$;

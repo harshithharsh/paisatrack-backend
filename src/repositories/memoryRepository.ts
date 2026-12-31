@@ -31,6 +31,9 @@ export class MemoryRepository implements Repository {
   async usersWithPricedInvestments() {
     return [...this.stores.entries()].filter(([, s]) => s.manual.some((m) => m.priceKind)).map(([id]) => id).sort((a, b) => a - b);
   }
+  async usersWithIndmoneySignIn() {
+    return [...this.stores.entries()].filter(([, s]) => s.secrets.has('indmoney.tokens')).map(([id]) => id).sort((a, b) => a - b);
+  }
   forUser(userId: number) {
     let store = this.stores.get(userId);
     if (!store) this.stores.set(userId, (store = new MemoryUserRepository(userId, this.ids)));
@@ -111,6 +114,7 @@ export class MemoryRepository implements Repository {
 /** One user's data, held apart from everyone else's. */
 export class MemoryUserRepository implements UserRepository {
   settings = new Map<string, string>();
+  secrets = new Map<string, string>();
   runs: SyncRun[] = [];
   snapshots: Snapshot[] = [];
   raw: { syncRunId: number; toolName: string; args: unknown; payload: unknown }[] = [];
@@ -136,6 +140,15 @@ export class MemoryUserRepository implements UserRepository {
   }
   async deleteSettings(keys: string[]) {
     keys.forEach((k) => this.settings.delete(k));
+  }
+  async getSecret(key: string) {
+    return this.secrets.get(key) ?? null;
+  }
+  async setSecret(key: string, value: string) {
+    this.secrets.set(key, value);
+  }
+  async deleteSecrets(keys: string[]) {
+    keys.forEach((k) => this.secrets.delete(k));
   }
   async saveUpstoxSnapshot(rows: unknown[]) {
     const s = { fetchedAt: new Date().toISOString(), rows: structuredClone(rows) };

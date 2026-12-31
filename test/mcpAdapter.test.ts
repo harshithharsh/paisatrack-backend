@@ -8,7 +8,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { extractPayload, IndmoneyMcpSource } from '../src/mcp/indmoneySource.js';
 import { AuthorizationRequiredError } from '../src/mcp/types.js';
+import { OWNER_ID } from '../src/repositories/types.js';
 import { MemoryRepository } from '../src/repositories/memoryRepository.js';
+
+/** The owner's connection: the only one INDMONEY_ACCESS_TOKEN applies to. */
+function ownerSource(config: ReturnType<typeof loadConfig>) {
+  const repo = new MemoryRepository();
+  return new IndmoneyMcpSource(config, repo, repo.forUser(OWNER_ID), { useAccessToken: true });
+}
 
 /** A local stand-in MCP server (NOT INDmoney) to exercise the real MCP client code path. */
 let server: Server;
@@ -76,7 +83,7 @@ const cfg = (token: string) =>
 describe('IndmoneyMcpSource against a local MCP server', () => {
   it('discovers tools and calls holdings once per asset type held, never other tools', async () => {
     calls.length = 0;
-    const source = new IndmoneyMcpSource(cfg('good-token'), new MemoryRepository());
+    const source = ownerSource(cfg('good-token'));
     const result = await source.fetchPortfolio();
     expect(result.tools.map((t) => t.name).sort()).toEqual(['get_mf_by_category', 'networth_holdings', 'networth_snapshot']);
     expect(result.tools.find((t) => t.name === 'get_mf_by_category')?.usedForSync).toBe(false);
@@ -91,7 +98,7 @@ describe('IndmoneyMcpSource against a local MCP server', () => {
   it('retries rate-limited calls and reports persistent errors', async () => {
     calls.length = 0;
     rateLimitNext = 1;
-    const source = new IndmoneyMcpSource(cfg('good-token'), new MemoryRepository());
+    const source = ownerSource(cfg('good-token'));
     const ok = await source.fetchPortfolio();
     expect(ok.calls.find((c) => c.args.asset_type === 'MF')?.error ?? null).toBeNull();
     expect(calls.filter((c) => c.startsWith('networth_holdings')).length).toBe(3); // MF, IND_STOCK + one retry
@@ -104,12 +111,12 @@ describe('IndmoneyMcpSource against a local MCP server', () => {
   });
 
   it('maps a 401 to AuthorizationRequiredError', async () => {
-    const source = new IndmoneyMcpSource(cfg('bad-token'), new MemoryRepository());
+    const source = ownerSource(cfg('bad-token'));
     await expect(source.listTools()).rejects.toBeInstanceOf(AuthorizationRequiredError);
   });
 
   it('reports not configured without a key or token', async () => {
-    const source = new IndmoneyMcpSource(loadConfig({ INDMONEY_MCP_URL: url } as NodeJS.ProcessEnv), new MemoryRepository());
+    const source = ownerSource(loadConfig({ INDMONEY_MCP_URL: url } as NodeJS.ProcessEnv));
     expect(source.authMethod()).toBe('not_configured');
     await expect(source.listTools()).rejects.toThrow(/not configured/);
   });

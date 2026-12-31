@@ -159,3 +159,19 @@ export class SyncService {
     return merged;
   }
 }
+
+/**
+ * One SyncService per person, made the first time they connect or refresh. Each one syncs only into that person's own
+ * data and keeps its own "refresh already running" lock, so two people can refresh at the same time.
+ */
+export class SyncRegistry {
+  private readonly services = new Map<number, SyncService>();
+
+  constructor(private readonly make: (userId: number) => SyncService) {}
+
+  for(userId: number): SyncService {
+    let service = this.services.get(userId);
+    if (!service) this.services.set(userId, (service = this.make(userId)));
+    return service;
+  }
+}

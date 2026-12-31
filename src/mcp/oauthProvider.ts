@@ -18,16 +18,19 @@ export const OAUTH_KEYS = {
 } as const;
 
 /**
- * Server-side OAuth 2.1 (PKCE + dynamic client registration) state for the INDmoney MCP server.
- * Everything is encrypted with SecretBox before it reaches Postgres, and nothing here is ever
- * returned to the frontend. The browser only sees the authorization URL.
+ * Server-side OAuth 2.1 (PKCE + dynamic client registration) state for one person's INDmoney sign-in.
+ * The app's registration with INDmoney (the client) is shared by everyone and kept in `appStore`; the person's
+ * tokens, PKCE verifier and sign-in state are theirs alone and kept in `userStore`. Everything is encrypted with
+ * SecretBox before it reaches Postgres, and nothing here is ever returned to the frontend. The browser only sees
+ * the authorization URL.
  */
 export class PersistentOAuthProvider implements OAuthClientProvider {
   /** Set when the SDK asks us to send the user to INDmoney's sign-in page. */
   pendingAuthorizationUrl: URL | null = null;
 
   constructor(
-    private readonly repo: SecretStore,
+    private readonly userStore: SecretStore,
+    private readonly appStore: SecretStore,
     private readonly box: SecretBox,
     private readonly callbackUrl: string,
     private readonly scope: string,
@@ -53,20 +56,25 @@ export class PersistentOAuthProvider implements OAuthClientProvider {
    * copying a database to another server) or isn't valid JSON is deleted and treated as missing, so the person is
    * asked to sign in to INDmoney again instead of getting an error.
    */
+  private storeFor(key: string): SecretStore {
+    return key === OAUTH_KEYS.client ? this.appStore : this.userStore;
+  }
+
   private async read<T>(key: string): Promise<T | undefined> {
-    const sealed = await this.repo.getSecret(key);
+    const store = this.storeFor(key);
+    const sealed = await store.getSecret(key);
     if (!sealed) return undefined;
     try {
       return JSON.parse(this.box.decrypt(sealed)) as T;
     } catch {
       logger.warn('Stored INDmoney sign-in data could not be read; it was removed and a new sign-in is needed', { key });
-      await this.repo.deleteSecrets([key]);
+      await store.deleteSecrets([key]);
       return undefined;
     }
   }
 
   private async write(key: string, value: unknown) {
-    await this.repo.setSecret(key, this.box.encrypt(JSON.stringify(value)));
+    await this.storeFor(key).setSecret(key, this.box.encrypt(JSON.stringify(value)));
   }
 
   async state() {
@@ -111,14 +119,14 @@ export class PersistentOAuthProvider implements OAuthClientProvider {
     return v;
   }
 
+  /**
+   * Called by the SDK when INDmoney rejects something, and by Disconnect. 'all' signs this person out; the shared
+   * registration is dropped only when INDmoney rejects the client itself ('client'), so others stay signed in.
+   */
   async invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery') {
-    const map = {
-      all: Object.values(OAUTH_KEYS),
-      client: [OAUTH_KEYS.client],
-      tokens: [OAUTH_KEYS.tokens],
-      verifier: [OAUTH_KEYS.verifier],
-      discovery: [OAUTH_KEYS.discovery],
-    };
-    await this.repo.deleteSecrets([...map[scope]]);
+    const personal = [OAUTH_KEYS.tokens, OAUTH_KEYS.verifier, OAUTH_KEYS.state, OAUTH_KEYS.discovery];
+    if (scope === 'client') return this.appStore.deleteSecrets([OAUTH_KEYS.client]);
+    const map = { all: personal, tokens: [OAUTH_KEYS.tokens], verifier: [OAUTH_KEYS.verifier], discovery: [OAUTH_KEYS.discovery] };
+    await this.userStore.deleteSecrets([...map[scope]]);
   }
 }
