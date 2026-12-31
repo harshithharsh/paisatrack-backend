@@ -24,9 +24,14 @@ describe('login', () => {
     expect((await request(app).get('/api/goals')).status).toBe(200);
 
     expect((await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: 'short' })).status).toBe(400);
-    const setup = await request(app).post('/api/auth/setup').send({ name: ' Harshith ', password: SECRET });
+    // The first account is the admin: it needs an email too.
+    const noEmail = await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    expect(noEmail.status).toBe(400);
+    expect(noEmail.body.error.message).toBe('Enter your email address');
+    expect((await request(app).post('/api/auth/setup').send({ name: 'Harshith', email: 'not-an-email', password: SECRET })).status).toBe(400);
+    const setup = await request(app).post('/api/auth/setup').send({ name: ' Harshith ', email: 'owner@example.com', password: SECRET });
     expect(setup.status).toBe(201);
-    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith', email: null, isOwner: true, signupOpen: false, inviteRequired: false, googleEnabled: false });
+    expect(setup.body).toEqual({ configured: true, authenticated: true, name: 'Harshith', email: 'owner@example.com', isOwner: true, signupOpen: false, inviteRequired: false, googleEnabled: false });
     expect(setup.headers['set-cookie'][0]).toMatch(/HttpOnly; SameSite=Lax/);
     const cookie = cookieFrom(setup);
 
@@ -46,14 +51,14 @@ describe('login', () => {
     expect((await request(app).get('/api/goals').set('Cookie', 'pt_session=made-up')).status).toBe(401);
 
     // A second setup can't replace the login.
-    expect((await request(app).post('/api/auth/setup').send({ name: 'Other', password: SECRET })).status).toBe(409);
+    expect((await request(app).post('/api/auth/setup').send({ name: 'Other', email: 'owner@example.com', password: SECRET })).status).toBe(409);
   });
 
   it('marks the session cookie Secure only when the app is served over HTTPS', async () => {
-    const plain = await request(make().app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    const plain = await request(make().app).post('/api/auth/setup').send({ name: 'Harshith', email: 'owner@example.com', password: SECRET });
     expect(plain.headers['set-cookie'][0]).not.toMatch(/Secure/);
     const https = make({ FRONTEND_URL: 'https://paisatrack.example.com', BACKEND_URL: 'https://paisatrack.example.com' });
-    const secure = await request(https.app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    const secure = await request(https.app).post('/api/auth/setup').send({ name: 'Harshith', email: 'owner@example.com', password: SECRET });
     expect(secure.headers['set-cookie'][0]).toMatch(/HttpOnly; Secure; SameSite=Lax/);
   });
 
@@ -68,7 +73,7 @@ describe('login', () => {
     expect(pre.headers['access-control-allow-origin']).toBe(web);
     expect(pre.headers['access-control-allow-credentials']).toBe('true');
     // Signing in from the web app sets a Secure cookie for the API's host, which the browser sends back.
-    const setup = await at(request(app).post('/api/auth/setup')).set('Origin', web).send({ name: 'Harshith', password: SECRET });
+    const setup = await at(request(app).post('/api/auth/setup')).set('Origin', web).send({ name: 'Harshith', email: 'owner@example.com', password: SECRET });
     expect(setup.headers['access-control-allow-origin']).toBe(web);
     expect(setup.headers['access-control-allow-credentials']).toBe('true');
     expect(setup.headers['set-cookie'][0]).toMatch(/HttpOnly; Secure; SameSite=Lax; Path=\//);
@@ -81,8 +86,9 @@ describe('login', () => {
   });
 
   it('lets the owner from before emails log in with the password alone, logs out, and locks after repeated wrong passwords', async () => {
-    const { app } = make();
-    const first = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET }));
+    const { app, repo } = make();
+    const first = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Harshith', email: 'owner@example.com', password: SECRET }));
+    repo.users[0].email = null; // an owner account made before accounts had emails
 
     const out = await request(app).post('/api/auth/logout').set('Cookie', first);
     // Signed out, nobody's name is shown.
@@ -107,7 +113,8 @@ describe('login', () => {
   it('gives the owner an email from OWNER_EMAIL, after which the password alone is not enough', async () => {
     const repo = new MemoryRepository();
     const mock = { INDMONEY_MODE: 'mock' } as NodeJS.ProcessEnv;
-    await request(createApp(loadConfig(mock), repo, new MockSource()).app).post('/api/auth/setup').send({ name: 'Harshith', password: SECRET });
+    await request(createApp(loadConfig(mock), repo, new MockSource()).app).post('/api/auth/setup').send({ name: 'Harshith', email: 'owner@example.com', password: SECRET });
+    repo.users[0].email = null; // an owner account made before accounts had emails
     // The same data, restarted with OWNER_EMAIL set.
     const { app } = createApp(loadConfig({ ...mock, OWNER_EMAIL: 'Owner@Example.com' } as NodeJS.ProcessEnv), repo, new MockSource());
     expect((await request(app).post('/api/auth/login').send({ password: SECRET })).body.error.code).toBe('email_required');
@@ -222,7 +229,7 @@ describe('sign-up', () => {
 describe('changing your name', () => {
   it('renames only the signed-in person, checks the name, and needs a session', async () => {
     const { app, repo } = make({ OPEN_SIGNUP: 'true' });
-    const owner = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Owner', password: SECRET }));
+    const owner = cookieFrom(await request(app).post('/api/auth/setup').send({ name: 'Owner', email: 'owner@example.com', password: SECRET }));
     expect((await request(app).put('/api/auth/name').send({ name: 'Nobody' })).status).toBe(401);
     expect((await request(app).put('/api/auth/name').set('Cookie', owner).send({ name: '   ' })).status).toBe(400);
     const res = await request(app).put('/api/auth/name').set('Cookie', owner).send({ name: '  Harshith A S ' });

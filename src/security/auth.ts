@@ -146,9 +146,11 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
   // First run only: creates the owner's account. Refused once any account exists.
   r.post('/setup', wrap(async (req, res) => {
     if (await configured()) return fail(res, 409, 'already_set_up', 'A login already exists. Log in instead.');
-    const parsed = z.object({ name, password, email: email.optional() }).safeParse(req.body);
+    // The first account is the owner (admin): it needs an email like every other account, to log in with it.
+    if (!String(req.body?.email ?? '').trim()) return fail(res, 400, 'invalid', 'Enter your email address');
+    const parsed = z.object({ name, password, email }).safeParse(req.body);
     if (!parsed.success) return fail(res, 400, 'invalid', parsed.error.issues[0]?.message ?? 'Invalid input');
-    const user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email ?? null, ...(await hashPassword(parsed.data.password)) });
+    const user = await repo.createUser({ name: parsed.data.name, email: parsed.data.email, ...(await hashPassword(parsed.data.password)) });
     await recordConsent(req, user.id);
     anyUsers = true;
     await startSession(res, user);
