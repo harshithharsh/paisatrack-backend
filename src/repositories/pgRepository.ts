@@ -8,7 +8,7 @@ import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiab
 import type {
   AccountKind, BudgetAccountInput, StoredBudgetAccount, BudgetCategory, BudgetItem, BudgetKind, BudgetItemInput, BudgetTransaction, BudgetTransactionInput, SavingsPoint, BudgetItemSchedule, PlanChange, BudgetTransfer, BudgetTransferInput,
 } from '../domain/budget.js';
-import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
+import type { ApplicationError, PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 import { OWNER_ID } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -203,6 +203,15 @@ export class PgRepository implements Repository {
   async usersWithPricedInvestments() {
     const { rows } = await this.pool.query('SELECT DISTINCT user_id FROM manual_investments WHERE price_kind IS NOT NULL ORDER BY user_id');
     return rows.map((r) => Number(r.user_id));
+  }
+
+  async recordApplicationError(e: ApplicationError) {
+    await this.pool.query(
+      `INSERT INTO application_error_log (method, path, status, error_code, error_name, message, stack, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [e.method, e.path, e.status, e.errorCode, e.errorName, e.message, e.stack, e.userId],
+    );
+    await this.pool.query(`DELETE FROM application_error_log WHERE occurred_at < now() - interval '90 days'`);
   }
 
   async usersWithIndmoneySignIn() {

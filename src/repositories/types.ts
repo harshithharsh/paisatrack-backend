@@ -106,6 +106,21 @@ export interface Repository extends SecretStore {
   usersWithPricedInvestments(): Promise<number[]>;
   /** Ids of users who are signed in to INDmoney (for the automatic refresh; ids only). */
   usersWithIndmoneySignIn(): Promise<number[]>;
+  /** Stores one failed request in application_error_log (and drops entries older than 90 days). */
+  recordApplicationError(entry: ApplicationError): Promise<void>;
+}
+
+/** One request that failed with a 500. Already stripped of secrets by the caller. */
+export interface ApplicationError {
+  method: string;
+  /** Without the query string. */
+  path: string;
+  status: number;
+  errorCode: string | null;
+  errorName: string | null;
+  message: string;
+  stack: string | null;
+  userId: number | null;
 }
 
 /**

@@ -3,7 +3,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { missingLiveConfig, type Config } from '../config.js';
 import { logger } from '../logger.js';
 import { AuthorizationRequiredError, NotConfiguredError, type PortfolioSource } from '../mcp/types.js';
-import { OWNER_ID, type Repository, type UserRepository } from '../repositories/types.js';
+import { OWNER_ID, type ApplicationError, type Repository, type UserRepository } from '../repositories/types.js';
 import { ownerOnly, userRoute } from '../security/session.js';
 import { UpstoxError, type UpstoxClient } from '../upstox/client.js';
 import { manualToLiability } from '../domain/manualLiabilities.js';
@@ -366,17 +366,49 @@ function errorCode(err: unknown) {
   return 'upstream_error';
 }
 
-/** Error text that is safe to show: strips anything that looks like a bearer token. */
+/** Error text that is safe to show or store: blanks out bearer tokens and API keys. */
 export function safeMessage(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  return redact(msg);
 }
 
-export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
+function redact(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,})/g, '[REDACTED KEY]')
+    .replace(/([?&](?:code|state|token|access_token|refresh_token|key)=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
+/** Builds the entry stored in application_error_log for one failed request: no query string, no secrets. */
+export function applicationErrorEntry(err: unknown, req: Request, status: number): ApplicationError {
+  return {
+    method: req.method,
+    path: (req.originalUrl || req.url).split('?')[0].slice(0, 500),
+    status,
+    errorCode: errorCode(err),
+    errorName: err instanceof Error ? err.name : null,
+    message: safeMessage(err).slice(0, 2000),
+    stack: err instanceof Error && err.stack ? redact(err.stack).slice(0, 8000) : null,
+    userId: req.userId ?? null,
+  };
+}
+
+/**
+ * The API's last error handler. Errors it didn't expect (500) are logged, sent to Sentry when configured, and stored in
+ * application_error_log through `record`; the browser only gets "Internal server error".
+ */
+export function createErrorHandler(record?: (entry: ApplicationError) => Promise<void>) {
+  return (err: unknown, req: Request, res: Response, next: NextFunction) => errorHandler(err, req, res, next, record);
+}
+
+export function errorHandler(err: unknown, req: Request, res: Response, _next: NextFunction, record?: (entry: ApplicationError) => Promise<void>) {
   const status = err instanceof AuthorizationRequiredError ? 401 : err instanceof NotConfiguredError ? 400 : 500;
   if (status === 500) {
     reportError(err);
-    logger.error('Unhandled error', { error: safeMessage(err) });
+    logger.error('Unhandled error', { error: safeMessage(err), method: req.method, path: (req.originalUrl || req.url).split('?')[0] });
+    // Storing it must never change the reply or crash the API.
+    record?.(applicationErrorEntry(err, req, status)).catch((e) =>
+      logger.warn('Could not store the error in application_error_log', { error: e instanceof Error ? e.message : String(e) }));
   }
   res.status(status).json({ error: { code: errorCode(err), message: status === 500 ? 'Internal server error' : safeMessage(err) } });
 }

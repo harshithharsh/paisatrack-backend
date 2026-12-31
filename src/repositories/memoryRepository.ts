@@ -5,7 +5,7 @@ import type { ManualLiability, ManualLiabilityInput } from '../domain/manualLiab
 import type { BudgetAccountInput, StoredBudgetAccount, BudgetItemSchedule, BudgetTransfer, BudgetTransferInput } from '../domain/budget.js';
 import { applyEntry, type RewardEntryInput, type RewardProgram, type RewardProgramInput } from '../domain/rewards.js';
 import type { BudgetCategory, BudgetItem, BudgetItemInput, BudgetKind, BudgetTransaction, BudgetTransactionInput, SavingsPoint } from '../domain/budget.js';
-import type { PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
+import type { ApplicationError, PerformancePoint, Repository, Snapshot, SyncRun, User, UserRepository } from './types.js';
 import { OWNER_ID } from './types.js';
 
 /** Id counters shared by every user's store, so ids are unique across users as they are in PostgreSQL. */
@@ -20,6 +20,7 @@ class Ids {
 /** In-memory Repository used by the unit tests: accounts, sessions and app secrets, plus one store per user. */
 export class MemoryRepository implements Repository {
   secrets = new Map<string, string>();
+  errors: (ApplicationError & { occurredAt: string })[] = [];
   users: User[] = [];
   sessions: { userId: number; tokenHash: string; expiresAt: number }[] = [];
   private readonly ids = new Ids();
@@ -30,6 +31,9 @@ export class MemoryRepository implements Repository {
   }
   async usersWithPricedInvestments() {
     return [...this.stores.entries()].filter(([, s]) => s.manual.some((m) => m.priceKind)).map(([id]) => id).sort((a, b) => a - b);
+  }
+  async recordApplicationError(e: ApplicationError) {
+    this.errors.push({ ...e, occurredAt: new Date().toISOString() });
   }
   async usersWithIndmoneySignIn() {
     return [...this.stores.entries()].filter(([, s]) => s.secrets.has('indmoney.tokens')).map(([id]) => id).sort((a, b) => a - b);

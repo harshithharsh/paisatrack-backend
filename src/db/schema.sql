@@ -399,3 +399,20 @@ BEGIN
     DELETE FROM oauth_secrets WHERE key IN ('indmoney.tokens', 'indmoney.code_verifier', 'indmoney.state', 'indmoney.discovery');
   END IF;
 END $$;
+
+-- Every request that failed with a 500 (an error the API didn't expect), for finding out what went wrong on a server
+-- whose logs are hard to reach. The path is stored without its query string (an INDmoney sign-in code travels there),
+-- bearer tokens and API keys are blanked out of the text, and rows older than 90 days are removed as new ones arrive.
+CREATE TABLE IF NOT EXISTS application_error_log (
+  id           BIGSERIAL PRIMARY KEY,
+  occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  method       TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  status       INTEGER NOT NULL,
+  error_code   TEXT,
+  error_name   TEXT,
+  message      TEXT NOT NULL,
+  stack        TEXT,
+  user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS application_error_log_occurred_at ON application_error_log (occurred_at);

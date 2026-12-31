@@ -6,7 +6,7 @@ import { IndmoneyMcpSource } from './mcp/indmoneySource.js';
 import { MockSource } from './mcp/mockSource.js';
 import type { PortfolioSource } from './mcp/types.js';
 import { OWNER_ID, type Repository } from './repositories/types.js';
-import { apiRouter, errorHandler } from './routes/api.js';
+import { apiRouter, createErrorHandler } from './routes/api.js';
 import { goalsRouter } from './routes/goals.js';
 import { accountRouter } from './routes/account.js';
 import { legalRouter } from './routes/legal.js';
@@ -138,6 +138,7 @@ export function createApp(
   app.use('/api/account', accountRouter());
   app.use('/api', apiRouter({ config, db: repo, sourceFor, dataSource, syncs, upstox }));
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'not_found', message: 'Not found' } }));
-  app.use(errorHandler);
+  // Unexpected (500) errors are also stored in application_error_log, without secrets.
+  app.use(createErrorHandler((entry) => repo.recordApplicationError(entry)));
   return { app, syncs, sourceFor, dataSource, prices };
 }
