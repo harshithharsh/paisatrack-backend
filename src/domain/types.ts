@@ -24,6 +24,8 @@ export interface Holding {
   priceKind?: 'stock' | 'mf';
   lastPrice?: number | null;
   priceAt?: string | null;
+  /** Hand-added fixed deposits: the terms, and the term, time left and amounts worked out from them. */
+  deposit?: import('./deposit.js').DepositInfo;
 }
 
 /** Totals over a subset of holdings (e.g. financial assets: everything except real estate and vehicles). */

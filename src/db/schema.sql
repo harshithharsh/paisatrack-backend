@@ -416,3 +416,13 @@ CREATE TABLE IF NOT EXISTS application_error_log (
   user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS application_error_log_occurred_at ON application_error_log (occurred_at);
+
+-- Fixed deposit terms for a hand-added investment: when it was opened, when it matures and its interest rate (% a
+-- year). All optional; the app works out the term, time left and the amount at maturity from them.
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS deposit_start DATE;
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS maturity_date DATE;
+ALTER TABLE manual_investments ADD COLUMN IF NOT EXISTS interest_rate NUMERIC CHECK (interest_rate IS NULL OR (interest_rate > 0 AND interest_rate <= 30));
+
+-- When each signed-in browser or phone last used the app. A session unused for an hour (SESSION_IDLE_MINUTES)
+-- is signed out. Existing sessions count from when this column was added.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now();

@@ -1,4 +1,5 @@
 import { computeProfitLoss, computeReturnPct } from './calculations.js';
+import { depositInfo, type DepositTerms } from './deposit.js';
 import type { Holding } from './types.js';
 
 export interface ManualInvestmentInput {
@@ -13,6 +14,8 @@ export interface ManualInvestmentInput {
    */
   priceKind?: PriceKind | null;
   priceRef?: string | null;
+  /** Fixed deposit terms (start, maturity, interest rate). Omitted on an update = keep them; null = none. */
+  deposit?: DepositTerms | null;
 }
 
 export type PriceKind = 'stock' | 'mf';
@@ -32,6 +35,7 @@ export interface ManualInvestment extends ManualInvestmentInput {
   lastPrice: number | null;
   prevClose: number | null;
   priceAt: string | null;
+  deposit: DepositTerms | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,6 +63,7 @@ export function manualToHolding(m: ManualInvestment): Holding {
     ...(m.priceKind && m.priceRef
       ? { symbol: m.priceKind === 'stock' ? m.priceRef : null, priceKind: m.priceKind, lastPrice: m.lastPrice, priceAt: m.priceAt }
       : {}),
+    ...(m.deposit ? { deposit: depositInfo(m.deposit, m.investedAmount) } : {}),
   };
 }
 

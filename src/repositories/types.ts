@@ -96,9 +96,12 @@ export interface Repository extends SecretStore {
   setUserGoogleSub(id: number, sub: string): Promise<User | null>;
 
   /** Stores a hash of the session token (never the token) and keeps only the user's newest `keep` sessions. */
-  createSession(userId: number, tokenHash: string, expiresAt: number, keep: number): Promise<void>;
-  /** The user a live session belongs to. */
-  findSession(tokenHash: string, now: number): Promise<{ userId: number } | null>;
+  createSession(userId: number, tokenHash: string, expiresAt: number, keep: number, now?: number): Promise<void>;
+  /**
+   * The user a live session belongs to: not expired, and used within the last `idleMs`. Marks it as used now
+   * (at most once a minute). A session idle for longer is deleted.
+   */
+  findSession(tokenHash: string, now: number, idleMs: number): Promise<{ userId: number } | null>;
   deleteSession(tokenHash: string): Promise<void>;
   /** Deletes an account and everything it owns (budget, goals, investments, settings, sessions). Never the owner's. */
   deleteUser(id: number): Promise<boolean>;

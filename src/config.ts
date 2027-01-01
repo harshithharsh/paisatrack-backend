@@ -46,6 +46,8 @@ const schema = z.object({
     .refine((v) => typeof v !== 'number' || v <= 10, 'TRUST_PROXY must be a number of proxies from 0 to 10'),
   /** true = anyone can create an account, no invite code. Each account still sees only its own data. */
   OPEN_SIGNUP: z.preprocess(emptyToUndefined, z.enum(['true', 'false']).default('false')).transform((v) => v === 'true'),
+  /** Minutes without use after which a sign-in ends (web and phone). */
+  SESSION_IDLE_MINUTES: z.preprocess(emptyToUndefined, z.coerce.number().int().min(5).max(10_080).default(60)),
 });
 
 export type Config = z.infer<typeof schema> & { toolArgs: Record<string, Record<string, unknown>> };

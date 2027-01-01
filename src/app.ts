@@ -106,7 +106,7 @@ export function createApp(
   // which is the only way the routes reach data. Before the first account exists the app is open so it can be set up.
   const googleClientIds = (config.GOOGLE_CLIENT_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   const googleVerifier = options.googleVerifier ?? (googleClientIds.length ? createGoogleVerifier(googleClientIds) : undefined);
-  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier, secureCookie: config.FRONTEND_URL.startsWith('https://') });
+  const auth = createAuth(repo, { inviteCode: config.INVITE_CODE, openSignup: config.OPEN_SIGNUP, ownerEmail: config.OWNER_EMAIL, googleVerifier, secureCookie: config.FRONTEND_URL.startsWith('https://'), idleMinutes: config.SESSION_IDLE_MINUTES });
   app.use('/api/auth', auth.router);
   // Public pages (no sign-in): the privacy policy and support page, linked from the app and the store listing.
   app.use('/api/legal', legalRouter(options.env));

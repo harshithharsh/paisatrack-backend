@@ -60,6 +60,8 @@ export interface AuthOptions {
   googleVerifier?: GoogleVerifier;
   /** Mark the session cookie Secure (HTTPS only). On when the app is served over HTTPS. */
   secureCookie?: boolean;
+  /** Sign out a session nobody has used for this many minutes. Default 60. */
+  idleMinutes?: number;
   now?: () => number;
 }
 
@@ -68,7 +70,7 @@ export interface AuthOptions {
  * cookie then says who they are. The guard puts that user's own repository on the request, which is the only way
  * routes reach data. Until the first account exists the app is open (so it can be set up) and acts as the owner.
  */
-export function createAuth(repo: Repository, { inviteCode, openSignup = false, ownerEmail, googleVerifier, secureCookie = false, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
+export function createAuth(repo: Repository, { inviteCode, openSignup = false, ownerEmail, googleVerifier, secureCookie = false, idleMinutes = 60, now = Date.now }: AuthOptions = {}): { router: Router; guard: RequestHandler } {
   const locks = lockouts(now);
   /** Who can make a new account: nobody, people with the invite code, or anyone. */
   const signupMode: 'closed' | 'invite' | 'open' = openSignup ? 'open' : inviteCode ? 'invite' : 'closed';
@@ -100,14 +102,14 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
   const userOf = async (req: Request): Promise<User | null> => {
     const token = cookieOf(req);
     if (!token) return null;
-    const session = await repo.findSession(sha(token), now());
+    const session = await repo.findSession(sha(token), now(), idleMinutes * 60_000);
     return session ? repo.getUser(session.userId) : null;
   };
   const setCookie = (res: Response, value: string, maxAge: number) =>
     res.setHeader('Set-Cookie', `${COOKIE}=${value}; HttpOnly;${secureCookie ? ' Secure;' : ''} SameSite=Lax; Path=/; Max-Age=${maxAge}`);
   const startSession = async (res: Response, user: User) => {
     const token = randomBytes(32).toString('base64url');
-    await repo.createSession(user.id, sha(token), now() + SESSION_DAYS * 86_400_000, MAX_SESSIONS);
+    await repo.createSession(user.id, sha(token), now() + SESSION_DAYS * 86_400_000, MAX_SESSIONS, now());
     setCookie(res, token, SESSION_DAYS * 86_400);
   };
   const fail = (res: Response, status: number, code: string, message: string) => res.status(status).json({ error: { code, message } });
@@ -130,6 +132,8 @@ export function createAuth(repo: Repository, { inviteCode, openSignup = false, o
     signupOpen: signupMode !== 'closed',
     inviteRequired: signupMode === 'invite',
     googleEnabled: !!googleVerifier,
+    /** The app signs you out after this many minutes without use. */
+    idleMinutes,
   });
 
   const password = z.string().min(8, 'Use at least 8 characters').max(200, 'Keep the password under 200 characters');

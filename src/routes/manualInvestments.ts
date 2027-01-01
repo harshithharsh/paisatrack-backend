@@ -5,6 +5,14 @@ import { livePricesOn, refreshUserPrices } from '../services/livePrices.js';
 import { isValidRef, type PriceService } from '../services/prices.js';
 
 const money = z.number().finite().min(0, 'Amounts cannot be negative').max(1e13, 'Amount is too large');
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2027-03-31').refine((d) => !Number.isNaN(Date.parse(`${d}T00:00:00Z`)), 'Not a real date');
+
+/** Fixed deposit terms. Omitted on an edit keeps the current ones; null removes them. */
+export const depositSchema = z.object({
+  startDate: day.nullable().default(null),
+  maturityDate: day,
+  interestRate: z.number().finite().gt(0, 'Enter the interest rate in % a year').max(30, 'An interest rate above 30% a year looks wrong'),
+}).refine((d) => !d.startDate || d.maturityDate > d.startDate, { path: ['maturityDate'], message: 'The maturity date must be after the start date' });
 
 export const manualInvestmentSchema = z.object({
   name: z.string().trim().min(1, 'Name is required').max(120, 'Keep the name under 120 characters'),
@@ -15,6 +23,7 @@ export const manualInvestmentSchema = z.object({
   // Optional market price link. Leaving both out on an edit keeps the current link; null removes it.
   priceKind: z.enum(['stock', 'mf']).nullable().optional(),
   priceRef: z.string().trim().max(40).nullable().optional(),
+  deposit: depositSchema.nullable().optional(),
 }).superRefine((m, ctx) => {
   if (!m.priceKind) return;
   if (!m.priceRef || !isValidRef(m.priceKind, m.priceRef)) {

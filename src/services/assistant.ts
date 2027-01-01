@@ -192,7 +192,7 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
   },
   {
     name: 'add_investment',
-    description: 'Add a holding by hand, without syncing: e.g. a mutual fund, stock, FD, PPF, gold, real estate. For a listed stock or mutual fund, find it with find_stock_or_fund and pass price_kind and price_ref with units so its value follows the market. Use the asset type names the user already has where one fits (get_overview lists them).',
+    description: 'Add a holding by hand, without syncing: e.g. a mutual fund, stock, FD, PPF, gold, real estate. For a listed stock or mutual fund, find it with find_stock_or_fund and pass price_kind and price_ref with units so its value follows the market. For a fixed deposit, pass maturity_date and interest_rate (and start_date when known) so the app tracks its term and amount at maturity. Use the asset type names the user already has where one fits (get_overview lists them).',
     input_schema: {
       type: 'object',
       properties: {
@@ -203,6 +203,9 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
         current_value: { type: 'number', description: 'Rupees it is worth today; for a linked holding, the best estimate (the live price replaces it)' },
         price_kind: { type: 'string', enum: ['stock', 'mf'] },
         price_ref: { type: 'string' },
+        start_date: { type: 'string', description: 'Fixed deposits: date it was opened, YYYY-MM-DD' },
+        maturity_date: { type: 'string', description: 'Fixed deposits: date it matures, YYYY-MM-DD; null removes the FD terms' },
+        interest_rate: { type: 'number', description: 'Fixed deposits: interest rate, % a year (e.g. 7.1)' },
       },
       required: ['name', 'asset_type', 'current_value'],
       additionalProperties: false,
@@ -222,6 +225,9 @@ const TOOLS: Anthropic.Beta.BetaTool[] = [
         current_value: { type: 'number' },
         price_kind: { type: 'string', enum: ['stock', 'mf'] },
         price_ref: { type: 'string' },
+        start_date: { type: 'string', description: 'Fixed deposits: date it was opened, YYYY-MM-DD' },
+        maturity_date: { type: 'string', description: 'Fixed deposits: date it matures, YYYY-MM-DD; null removes the FD terms' },
+        interest_rate: { type: 'number', description: 'Fixed deposits: interest rate, % a year (e.g. 7.1)' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -345,6 +351,7 @@ const inputs = {
     id: z.number().int().optional(), name: z.string().optional(), asset_type: z.string().optional(), units: z.number().nullable().optional(),
     invested_amount: z.number().nullable().optional(), current_value: z.number().optional(),
     price_kind: z.enum(['stock', 'mf']).nullable().optional(), price_ref: z.string().nullable().optional(),
+    start_date: z.string().nullable().optional(), maturity_date: z.string().nullable().optional(), interest_rate: z.number().nullable().optional(),
   }),
   goal: z.object({
     id: z.number().int().optional(), name: z.string().optional(), kind: z.enum(['save', 'payoff', 'receive']).optional(),
@@ -370,6 +377,16 @@ function toolbox(
   dataChanged?: () => void,
 ) {
   /** A hand-added investment as the API takes it, from the tool's fields over its current settings. */
+  /** FD terms from the tool's fields over the current ones: none given keeps them, maturity_date null removes them. */
+  const depositOf = (i: z.infer<typeof inputs.investment>, base?: ManualInvestment) => {
+    if (i.start_date === undefined && i.maturity_date === undefined && i.interest_rate === undefined) return base ? undefined : null;
+    if (i.maturity_date === null) return null;
+    return {
+      startDate: i.start_date !== undefined ? i.start_date : base?.deposit?.startDate ?? null,
+      maturityDate: i.maturity_date ?? base?.deposit?.maturityDate,
+      interestRate: i.interest_rate ?? base?.deposit?.interestRate,
+    };
+  };
   const investmentBody = (i: z.infer<typeof inputs.investment>, base?: ManualInvestment) => {
     const parsed = manualInvestmentSchema.safeParse({
       name: i.name ?? base?.name,
@@ -379,13 +396,14 @@ function toolbox(
       currentValue: i.current_value ?? base?.currentValue,
       priceKind: i.price_kind !== undefined ? i.price_kind : base?.priceKind ?? null,
       priceRef: i.price_ref !== undefined ? i.price_ref : base?.priceRef ?? null,
+      deposit: depositOf(i, base),
     });
     if (!parsed.success) throw new ToolError(parsed.error.issues.map((x) => `${x.path.join('.')}: ${x.message}`).join('; '));
     return parsed.data;
   };
   const undoInvestment = (m: ManualInvestment) => ({
     name: m.name, assetType: m.assetType, quantity: m.quantity, investedAmount: m.investedAmount, currentValue: m.currentValue,
-    priceKind: m.priceKind, priceRef: m.priceRef,
+    priceKind: m.priceKind, priceRef: m.priceRef, deposit: m.deposit,
   });
   /** A goal as the Goals API takes it, from the tool's fields over the goal's current settings. */
   const goalBody = async (i: z.infer<typeof inputs.goal>, base?: Goal) => {

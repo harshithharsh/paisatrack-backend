@@ -13,6 +13,11 @@ import { OWNER_ID } from './types.js';
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : v ? String(v) : null);
+/** A DATE column as YYYY-MM-DD. node-pg reads DATE as local midnight, so the local parts are the stored day. */
+const dateOnly = (v: unknown): string | null => {
+  if (v instanceof Date) return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+  return v ? String(v).slice(0, 10) : null;
+};
 
 function toSyncRun(r: Record<string, unknown>): SyncRun {
   return {
@@ -170,6 +175,9 @@ function toManual(r: Record<string, unknown>): ManualInvestment {
     lastPrice: num(r.last_price),
     prevClose: num(r.prev_close),
     priceAt: iso(r.price_at),
+    deposit: r.maturity_date
+      ? { startDate: dateOnly(r.deposit_start), maturityDate: dateOnly(r.maturity_date)!, interestRate: Number(r.interest_rate) }
+      : null,
     createdAt: iso(r.created_at)!,
     updatedAt: iso(r.updated_at)!,
   };
@@ -283,8 +291,11 @@ export class PgRepository implements Repository {
     return rows[0] ? toUser(rows[0]) : null;
   }
 
-  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number) {
-    await this.pool.query('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, to_timestamp($3::double precision / 1000))', [tokenHash, userId, expiresAt]);
+  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number, now = Date.now()) {
+    await this.pool.query(
+      'INSERT INTO sessions (token_hash, user_id, expires_at, last_seen_at) VALUES ($1, $2, to_timestamp($3::double precision / 1000), to_timestamp($4::double precision / 1000))',
+      [tokenHash, userId, expiresAt, now],
+    );
     // Keep the user's newest sessions, and clear out expired ones while we are here.
     await this.pool.query(
       `DELETE FROM sessions WHERE expires_at <= now() OR (user_id = $1 AND token_hash NOT IN (
@@ -293,12 +304,23 @@ export class PgRepository implements Repository {
     );
   }
 
-  async findSession(tokenHash: string, now: number) {
+  async findSession(tokenHash: string, now: number, idleMs: number) {
     const { rows } = await this.pool.query(
-      'SELECT user_id FROM sessions WHERE token_hash = $1 AND expires_at > to_timestamp($2::double precision / 1000)',
+      `SELECT user_id, extract(epoch FROM last_seen_at) * 1000 AS seen FROM sessions
+       WHERE token_hash = $1 AND expires_at > to_timestamp($2::double precision / 1000)`,
       [tokenHash, now],
     );
-    return rows[0] ? { userId: rows[0].user_id as number } : null;
+    if (!rows[0]) return null;
+    const seen = Number(rows[0].seen);
+    if (now - seen > idleMs) {
+      await this.deleteSession(tokenHash);
+      return null;
+    }
+    // Saved at most once a minute, so ordinary requests don't each write to the database.
+    if (now - seen > 60_000) {
+      await this.pool.query('UPDATE sessions SET last_seen_at = to_timestamp($2::double precision / 1000) WHERE token_hash = $1', [tokenHash, now]);
+    }
+    return { userId: rows[0].user_id as number };
   }
 
   async deleteSession(tokenHash: string) {
@@ -496,6 +518,7 @@ class PgUserRepository implements UserRepository {
     }));
   }
 
+
   async listGoals() {
     const { rows } = await this.pool.query(`SELECT ${GOAL_COLUMNS} FROM goals WHERE user_id = $1 ORDER BY position NULLS LAST, target_date, id`, [this.uid]);
     return rows.map(toGoal);
@@ -564,9 +587,11 @@ class PgUserRepository implements UserRepository {
 
   async createManualInvestment(m: ManualInvestmentInput) {
     const { rows } = await this.pool.query(
-      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value, user_id, price_kind, price_ref)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null],
+      `INSERT INTO manual_investments (name, asset_type, quantity, invested_amount, current_value, user_id, price_kind, price_ref,
+         deposit_start, maturity_date, interest_rate)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null,
+        m.deposit?.startDate ?? null, m.deposit?.maturityDate ?? null, m.deposit?.interestRate ?? null],
     );
     return toManual(rows[0]);
   }
@@ -580,10 +605,15 @@ class PgUserRepository implements UserRepository {
          price_ref = CASE WHEN $8 THEN $10::text ELSE price_ref END,
          last_price = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE last_price END,
          prev_close = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE prev_close END,
-         price_at = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE price_at END
+         price_at = CASE WHEN $8 AND (price_kind IS DISTINCT FROM $9::text OR price_ref IS DISTINCT FROM $10::text) THEN NULL ELSE price_at END,
+         -- $11 says whether the deposit terms are being set (omitted = keep them).
+         deposit_start = CASE WHEN $11 THEN $12::date ELSE deposit_start END,
+         maturity_date = CASE WHEN $11 THEN $13::date ELSE maturity_date END,
+         interest_rate = CASE WHEN $11 THEN $14::numeric ELSE interest_rate END
        WHERE id = $1 AND user_id = $7 RETURNING *`,
       [id, m.name, m.assetType, m.quantity, m.investedAmount, m.currentValue, this.uid,
-        m.priceKind !== undefined, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null],
+        m.priceKind !== undefined, m.priceKind ?? null, m.priceKind ? (m.priceRef ?? null) : null,
+        m.deposit !== undefined, m.deposit?.startDate ?? null, m.deposit?.maturityDate ?? null, m.deposit?.interestRate ?? null],
     );
     return rows[0] ? toManual(rows[0]) : null;
   }

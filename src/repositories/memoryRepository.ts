@@ -22,7 +22,7 @@ export class MemoryRepository implements Repository {
   secrets = new Map<string, string>();
   errors: (ApplicationError & { occurredAt: string })[] = [];
   users: User[] = [];
-  sessions: { userId: number; tokenHash: string; expiresAt: number }[] = [];
+  sessions: { userId: number; tokenHash: string; expiresAt: number; lastSeenAt?: number }[] = [];
   private readonly ids = new Ids();
   private readonly stores = new Map<number, MemoryUserRepository>();
 
@@ -91,15 +91,21 @@ export class MemoryRepository implements Repository {
     user.googleSub = sub;
     return user;
   }
-  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number) {
-    this.sessions.push({ userId, tokenHash, expiresAt });
+  async createSession(userId: number, tokenHash: string, expiresAt: number, keep: number, now = Date.now()) {
+    this.sessions.push({ userId, tokenHash, expiresAt, lastSeenAt: now });
     const mine = this.sessions.filter((s) => s.userId === userId);
     const drop = new Set(mine.slice(0, Math.max(0, mine.length - keep)));
     this.sessions = this.sessions.filter((s) => !drop.has(s));
   }
-  async findSession(tokenHash: string, now: number) {
+  async findSession(tokenHash: string, now: number, idleMs: number) {
     const s = this.sessions.find((x) => x.tokenHash === tokenHash && x.expiresAt > now);
-    return s ? { userId: s.userId } : null;
+    if (!s) return null;
+    if (now - (s.lastSeenAt ?? now) > idleMs) {
+      await this.deleteSession(tokenHash);
+      return null;
+    }
+    s.lastSeenAt = now;
+    return { userId: s.userId };
   }
   async deleteSession(tokenHash: string) {
     this.sessions = this.sessions.filter((s) => s.tokenHash !== tokenHash);
@@ -246,7 +252,7 @@ export class MemoryUserRepository implements UserRepository {
     const now = new Date().toISOString();
     const priceKind = input.priceKind ?? null;
     const m: ManualInvestment = {
-      ...input, priceKind, priceRef: priceKind ? (input.priceRef ?? null) : null,
+      ...input, priceKind, priceRef: priceKind ? (input.priceRef ?? null) : null, deposit: input.deposit ?? null,
       lastPrice: null, prevClose: null, priceAt: null, id: this.ids.take('manual'), createdAt: now, updatedAt: now,
     };
     this.manual.push(m);
@@ -255,8 +261,9 @@ export class MemoryUserRepository implements UserRepository {
   async updateManualInvestment(id: number, input: ManualInvestmentInput) {
     const m = this.manual.find((x) => x.id === id);
     if (!m) return null;
-    const { priceKind, priceRef, ...rest } = input;
+    const { priceKind, priceRef, deposit, ...rest } = input;
     Object.assign(m, rest, { updatedAt: new Date().toISOString() });
+    if (deposit !== undefined) m.deposit = deposit;
     if (priceKind !== undefined) {
       const ref = priceKind ? (priceRef ?? null) : null;
       if (priceKind !== m.priceKind || ref !== m.priceRef) Object.assign(m, { lastPrice: null, prevClose: null, priceAt: null });
