@@ -25,6 +25,7 @@ import { createPriceService, type PriceService } from './services/prices.js';
 import { pricesRouter } from './routes/prices.js';
 import { createAuth } from './security/auth.js';
 import { createGoogleVerifier, type GoogleVerifier } from './security/google.js';
+import { alertsRouter, gmailCallbackRouter } from './routes/alerts.js';
 import { hostCheck } from './security/hostCheck.js';
 import { SecretBox } from './security/crypto.js';
 import { SyncRegistry, SyncService } from './services/syncService.js';
@@ -60,6 +61,8 @@ export function createApp(
     googleVerifier?: GoogleVerifier;
     /** Market prices for linked hand-added investments (tests pass a fake). */
     prices?: PriceService;
+    /** fetch used for Google's sign-in and Gmail APIs when reading bank alerts (tests pass a fake). */
+    gmailFetch?: typeof fetch;
   } = {},
 ) {
   const upstox = options.upstox ?? new UpstoxClient(config.UPSTOX_ANALYTICS_TOKEN, config.UPSTOX_API_BASE);
@@ -110,6 +113,15 @@ export function createApp(
   app.use('/api/auth', auth.router);
   // Public pages (no sign-in): the privacy policy and support page, linked from the app and the store listing.
   app.use('/api/legal', legalRouter(options.env));
+  // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
+  let box: SecretBox | undefined;
+  try {
+    box = config.TOKEN_ENCRYPTION_KEY ? new SecretBox(config.TOKEN_ENCRYPTION_KEY) : undefined;
+  } catch {
+    box = undefined;
+  }
+  // Google sends you back here from the Gmail consent page, in a browser with no PaisaTrack sign-in.
+  app.use('/api/alerts/gmail/callback', gmailCallbackRouter({ config, repo, box, fetchFn: options.gmailFetch }));
   app.use('/api', auth.guard);
   // INDmoney access is read-only: there are no trade, order or transfer routes.
   // The only writes are to this app's own tables (goals, manual investments, manual liabilities, budget, settings).
@@ -120,17 +132,11 @@ export function createApp(
   app.use('/api/liabilities/manual', manualLiabilitiesRouter());
   app.use('/api/rewards', rewardsRouter(options.today));
   app.use('/api/recurring', recurringRouter(options.today));
+  app.use('/api/alerts', alertsRouter({ config, box, fetchFn: options.gmailFetch, today: options.today }));
   const fx = options.fx ?? createFxService();
   const budget = budgetRouter({ dataSource: dataSource, fx });
   app.use('/api/budget', budget);
   app.use('/api/strength', strengthRouter({ dataSource: dataSource, fx, today: options.today }));
-  // Saved AI keys are encrypted with the same key as the INDmoney tokens, when one is configured.
-  let box: SecretBox | undefined;
-  try {
-    box = config.TOKEN_ENCRYPTION_KEY ? new SecretBox(config.TOKEN_ENCRYPTION_KEY) : undefined;
-  } catch {
-    box = undefined;
-  }
   const goals = goalsRouter({ dataSource: dataSource, today: options.today });
   app.use('/api/settings', settingsRouter(options.env, options.geminiFetch, box, repo.forUser(OWNER_ID)));
   app.use('/api/assistant', assistantRouter({ budget, dataSource: dataSource, createClient: options.assistantClient, geminiFetch: options.geminiFetch, env: options.env, box, owner: repo.forUser(OWNER_ID), goals: goals.writer, prices }));

@@ -33,6 +33,13 @@ const schema = z.object({
   /** Google OAuth client IDs (iOS and web), comma-separated. Unset = Google sign-in is off. Public identifiers, not secrets. */
   GOOGLE_CLIENT_IDS: z.preprocess(emptyToUndefined, z.string().optional()),
   /**
+   * Bank alerts from Gmail: a Google OAuth "Web application" client whose redirect URI is
+   * BACKEND_URL/api/alerts/gmail/callback, with the Gmail API turned on. Unset = reading alerts is off.
+   * Also needs TOKEN_ENCRYPTION_KEY, which encrypts each person's Gmail token. The secret is a secret: keep it in .env.
+   */
+  GMAIL_CLIENT_ID: z.preprocess(emptyToUndefined, z.string().optional()),
+  GMAIL_CLIENT_SECRET: z.preprocess(emptyToUndefined, z.string().optional()),
+  /**
    * Which proxies in front of the API to believe about the visitor's address (X-Forwarded-For), so sign-in lockouts
    * apply per person. `loopback` (default) = a proxy on this machine, such as nginx. A number = that many proxies in
    * front of the API, e.g. `2` for a CDN plus the host's own proxy. Or a comma-separated list of proxy addresses or
