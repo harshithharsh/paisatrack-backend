@@ -296,14 +296,14 @@ export function rewardsWorth(goal: { rewardIds?: number[] }, programs: RewardPro
   return round(linkedRewards(goal, programs).reduce((a, p) => a + (p.value ?? 0), 0), 2);
 }
 
-/** Every debt a pay-off goal can link: INDmoney loans and cards from the latest sync, and manual ones. */
+/** Every debt a pay-off goal can link: INDmoney loans from the latest sync (its cards are left out), and manual ones. */
 export function availableDebts(
-  indmoney: { kind: Debt['kind']; name: string; amount: number | null; source?: 'manual' }[],
+  indmoney: { kind: Debt['kind']; name: string; amount: number | null; source?: string }[],
   manual: { id: number; name: string; kind: Debt['kind']; amount: number }[],
 ): Debt[] {
   return [
     ...indmoney
-      .filter((l) => !l.source)
+      .filter((l) => !l.source && l.kind !== 'credit_card')
       .map((l) => ({ key: `indmoney:${l.kind}:${l.name}`, name: l.name, kind: l.kind, source: 'indmoney' as const, amount: l.amount })),
     ...manual.map((d) => ({ key: `manual:${d.id}`, name: d.name, kind: d.kind, source: 'manual' as const, amount: d.amount })),
   ];

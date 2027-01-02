@@ -92,29 +92,21 @@ export const inrPer = (c: Currency, rates: InrRates | null): number | null => (c
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
-/** INDmoney bank accounts and cards, and manual cards, keyed the way an account's reference_key names them. */
-function referenceFigures(snapshot: Snapshot | null, manualDebts: ManualLiability[]) {
-  const at = snapshot?.capturedAt ?? null;
+/**
+ * Manual cards, keyed the way an account's reference_key names them. Bank accounts and cards are PaisaTrack's own:
+ * their balances are what you enter on the Budget page, never INDmoney's.
+ */
+function referenceFigures(_snapshot: Snapshot | null, manualDebts: ManualLiability[]) {
   const refs = new Map<string, NonNullable<BudgetAccount['reference']>>();
-  for (const h of snapshot?.holdings ?? []) {
-    if (h.assetType === SAVINGS_ASSET_TYPE) refs.set(`indmoney:bank:${h.assetName}`, { amount: h.currentValue, dueDate: null, at, source: 'indmoney' });
-  }
-  for (const l of snapshot?.liabilities?.items ?? []) {
-    if (l.kind === 'credit_card' && !l.source) refs.set(`indmoney:credit_card:${l.name}`, { amount: l.amount, dueDate: l.dueDate, at, source: 'indmoney' });
-  }
   for (const d of manualDebts) {
     if (d.kind === 'credit_card') refs.set(`manual:${d.id}`, { amount: d.amount, dueDate: d.dueDate, at: d.updatedAt, source: 'manual' });
   }
   return refs;
 }
 
-/** The list a new Budget starts with: INDmoney bank accounts and cards, manual cards, and Cash. Balances start empty. */
-export function startingAccounts(snapshot: Snapshot | null, manualDebts: ManualLiability[]) {
+/** The list a new Budget starts with: manual cards and Cash. Balances start empty; you add your banks and cards. */
+export function startingAccounts(_snapshot: Snapshot | null, manualDebts: ManualLiability[]) {
   return [
-    ...(snapshot?.holdings ?? []).filter((h) => h.assetType === SAVINGS_ASSET_TYPE)
-      .map((h) => ({ kind: 'bank' as const, name: h.assetName, referenceKey: `indmoney:bank:${h.assetName}` })),
-    ...(snapshot?.liabilities?.items ?? []).filter((l) => l.kind === 'credit_card' && !l.source)
-      .map((l) => ({ kind: 'credit_card' as const, name: l.name, referenceKey: `indmoney:credit_card:${l.name}` })),
     ...manualDebts.filter((d) => d.kind === 'credit_card')
       .map((d) => ({ kind: 'credit_card' as const, name: d.name, referenceKey: `manual:${d.id}` })),
     { kind: 'cash' as const, name: 'Cash', referenceKey: null },

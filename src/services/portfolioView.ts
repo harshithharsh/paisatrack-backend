@@ -2,7 +2,7 @@ import { editedSnapshot } from './loanEdits.js';
 import { countedManualLiabilities } from './loanStatus.js';
 import { computeAllocation, computeSummary } from '../domain/calculations.js';
 import { manualToHolding } from '../domain/manual.js';
-import type { AllocationSlice, DataSource, Holding, PortfolioSummary } from '../domain/types.js';
+import type { AllocationSlice, DataSource, Holding, Liability, PortfolioSummary } from '../domain/types.js';
 import type { Snapshot, UserRepository } from '../repositories/types.js';
 import { currentAccountBalances, SAVINGS_ASSET_TYPE } from '../routes/budget.js';
 
@@ -81,29 +81,29 @@ export async function portfolioView(repo: UserRepository, dataSource: DataSource
     assetTypeNames(repo),
   ]);
   const manualHoldings = manual.map(manualToHolding);
-  // Hidden synced holdings are left out everywhere: lists, totals, allocation, net worth and goals.
+  const money = await budgetMoney(repo, snapshot, names[SAVINGS_ASSET_TYPE] ?? SAVINGS_ASSET_TYPE);
+  // Hidden synced holdings are left out everywhere: lists, totals, allocation, net worth and goals. INDmoney's savings
+  // accounts are left out too: bank balances are the Budget page's, shown here as Savings Accounts.
   const synced = (snapshot?.holdings ?? [])
-    .filter((h) => !hidden.some((x) => sameHolding(h, x)))
+    .filter((h) => h.assetType !== SAVINGS_ASSET_TYPE && !hidden.some((x) => sameHolding(h, x)))
     .map((h) => (names[h.assetType] ? { ...h, assetType: names[h.assetType] } : h));
-  const holdings = [...synced, ...manualHoldings];
+  const holdings = [...synced, ...manualHoldings, ...money.banks];
+  // INDmoney's loans only: credit cards are the Budget page's (summary.budgetCards).
+  const report = snapshot?.liabilities;
+  const indmoneyLoans = report ? report.loansTotal ?? sumAmounts(report.items.filter((l) => l.kind !== 'credit_card')) : null;
   const summary = computeSummary(holdings, {
     netWorth: snapshot?.summary.netWorth?.value ?? null,
-    liabilities: snapshot?.summary.liabilities?.value ?? null,
+    liabilities: report ? indmoneyLoans : snapshot?.summary.liabilities?.value ?? null,
   });
   if (manualDebts.length) {
     const total = Math.round(manualDebts.reduce((a, d) => a + d.amount, 0) * 100) / 100;
     summary.manualLiabilities = { count: manualDebts.length, total };
   }
-  // Money in bank, cash and wallets (Budget page balances). Skip a bank whose INDmoney savings account is already a holding.
-  const inIndmoney = new Set(synced.filter((h) => h.assetType === SAVINGS_ASSET_TYPE || h.assetType === names[SAVINGS_ASSET_TYPE]).map((h) => `indmoney:bank:${h.assetName}`));
-  const counted = (await currentAccountBalances(repo, snapshot))
-    .filter((a) => a.kind !== 'credit_card' && a.balanceInr !== null)
-    .filter((a) => !(a.referenceKey && inIndmoney.has(a.referenceKey)));
-  if (counted.length) {
-    summary.accounts = { count: counted.length, total: Math.round(counted.reduce((t, a) => t + (a.balanceInr ?? 0), 0) * 100) / 100 };
-  }
+  // Cash and wallets from the Budget page (its bank accounts are already holdings above).
+  if (money.other.length) summary.accounts = { count: money.other.length, total: sumAmounts(money.other.map((a) => ({ amount: a.balanceInr }))) };
+  if (money.cards.length) summary.budgetCards = { count: money.cards.length, total: sumAmounts(money.cards) };
   if (summary.totalCurrentValue !== null || summary.accounts) {
-    const owed = Math.round(((summary.liabilities?.value ?? 0) + (summary.manualLiabilities?.total ?? 0)) * 100) / 100;
+    const owed = Math.round(((summary.liabilities?.value ?? 0) + (summary.manualLiabilities?.total ?? 0) + (summary.budgetCards?.total ?? 0)) * 100) / 100;
     const assets = Math.round(((summary.totalCurrentValue ?? 0) + (summary.accounts?.total ?? 0)) * 100) / 100;
     summary.netWorth = {
       value: Math.round((assets - owed) * 100) / 100,
@@ -123,6 +123,29 @@ export async function portfolioView(repo: UserRepository, dataSource: DataSource
     holdings: holdings.sort((a, b) => (b.currentValue ?? -1) - (a.currentValue ?? -1)),
     summary,
     allocation: computeAllocation(holdings),
-    available: snapshot !== null || manualHoldings.length > 0,
+    available: snapshot !== null || manualHoldings.length > 0 || money.banks.length > 0,
   };
+}
+
+const sumAmounts = (xs: { amount: number | null }[]) => Math.round(xs.reduce((t, x) => t + (x.amount ?? 0), 0) * 100) / 100;
+
+/**
+ * The Budget page's accounts as PaisaTrack counts them: bank accounts as Savings Accounts holdings, credit cards as
+ * debts (what they owe), and cash and wallets as money on hand. A card linked to a debt you added by hand is that
+ * debt already, so it isn't counted again.
+ */
+export async function budgetMoney(repo: UserRepository, snapshot: Snapshot | null, savingsType = SAVINGS_ASSET_TYPE) {
+  const accounts = await currentAccountBalances(repo, snapshot);
+  const banks: Holding[] = accounts
+    .filter((a) => a.kind === 'bank' && a.balanceInr !== null)
+    .map((a) => ({
+      id: `budget-${a.id}`, assetName: a.name, assetType: savingsType, symbol: null, broker: 'Budget', currency: 'INR', currencyAssumed: false,
+      quantity: null, investedAmount: null, currentValue: a.balanceInr, profitLoss: null, returnPct: null, dayChange: null,
+      source: 'budget', budgetAccountId: a.id ?? undefined,
+    }));
+  const cards: Liability[] = accounts
+    .filter((a) => a.kind === 'credit_card' && !a.referenceKey?.startsWith('manual:') && (a.balanceInr ?? 0) > 0)
+    .map((a) => ({ id: `budget-${a.id}`, kind: 'credit_card', name: a.name, detail: null, amount: a.balanceInr, dueDate: null, source: 'budget', budgetAccountId: a.id ?? undefined }));
+  const other = accounts.filter((a) => a.kind !== 'bank' && a.kind !== 'credit_card' && a.balanceInr !== null);
+  return { banks, cards, other };
 }

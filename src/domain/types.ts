@@ -18,8 +18,10 @@ export interface Holding {
   returnPct: number | null;
   /** Change in current value since the previous trading day, as INDmoney reports it. null when not provided. */
   dayChange?: number | null;
-  /** 'manual' for investments the user added by hand; absent means it came from INDmoney. */
-  source?: 'indmoney' | 'manual' | 'upstox';
+  /** 'manual' for investments the user added by hand, 'budget' for a Budget bank account; absent means INDmoney. */
+  source?: 'indmoney' | 'manual' | 'upstox' | 'budget';
+  /** Budget bank accounts shown as a holding: the account's id, to edit it on the Budget page. */
+  budgetAccountId?: number;
   /** Hand-added holdings linked to a market price: which kind, the last price and when it is from. */
   priceKind?: 'stock' | 'mf';
   lastPrice?: number | null;
@@ -70,10 +72,12 @@ export interface PortfolioSummary {
   /** Hand-entered debts; added to the liabilities figure, not to INDmoney's reported net worth. */
   manualLiabilities?: { count: number; total: number };
   /**
-   * Bank, cash and wallet balances from the Budget page, added to net worth's assets. A bank INDmoney already reports
-   * (linked to its savings account) is left out here, since INDmoney's figure is already among the holdings.
+   * Cash and wallet balances from the Budget page, added to net worth's assets. Budget bank accounts are holdings
+   * (Savings Accounts) instead, so they count once.
    */
   accounts?: { count: number; total: number };
+  /** What the Budget page's credit cards owe; added to the liabilities figure. */
+  budgetCards?: { count: number; total: number };
   /** Hand-entered investments included in the totals above (not in INDmoney's net worth). */
   manual?: { count: number; currentValue: number };
   liabilities: { value: number; source: 'reported_by_indmoney' } | null;
@@ -88,9 +92,11 @@ export interface Liability {
   amount: number | null;
   /** Credit cards only (YYYY-MM-DD). */
   dueDate: string | null;
-  /** 'manual' for debts the user added; absent means INDmoney reported it. */
-  source?: 'manual';
+  /** 'manual' for debts the user added, 'budget' for a Budget credit card; absent means INDmoney reported it. */
+  source?: 'manual' | 'budget';
   manualId?: number;
+  /** Budget credit cards: the account's id, to edit it on the Budget page. */
+  budgetAccountId?: number;
   /** Your own loan marked Closed: amount is 0 (it counts ₹0) and this is the amount you had typed. */
   typedAmount?: number;
   /** Your own label for a loan (set on the Liabilities page); 'active' until you change it. */

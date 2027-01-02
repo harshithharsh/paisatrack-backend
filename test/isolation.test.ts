@@ -329,7 +329,8 @@ describe.each(backends)('two users, $name', ({ make }) => {
     expect((await b.post('/budget/accounts', { kind: 'bank', name: 'ICICI Bank', balance: 50000 })).status).toBe(201);
     const res = await b.get('/dashboard/summary');
     expect(res.body.available).toBe(true);
-    expect(res.body.summary.accounts).toEqual({ count: 1, total: 50000 });
+    // A Budget bank account counts as a Savings Accounts holding.
+    expect(res.body.summary).toMatchObject({ holdingsCount: 1, totalCurrentValue: 50000 });
     expect(res.body.summary.netWorth.value).toBe(50000);
   });
 
@@ -395,8 +396,9 @@ describe.each(backends)('two users, $name', ({ make }) => {
 
     // With no synced data the guest can still use Budget, goals, investments and liabilities end to end.
     const own = await fill(b, 'GUESTDATA');
-    expect((await b.get('/dashboard/summary')).body).toMatchObject({ available: true, summary: { totalCurrentValue: 60000 } });
-    expect((await b.get('/portfolio/holdings')).body.holdings).toHaveLength(1);
+    // The gold, plus the Savings bank account (₹1,000 less the ₹320 lunch) as a Savings Accounts holding.
+    expect((await b.get('/dashboard/summary')).body).toMatchObject({ available: true, summary: { totalCurrentValue: 60680 } });
+    expect((await b.get('/portfolio/holdings')).body.holdings).toHaveLength(2);
     expect((await b.get('/goals')).body.goals[0]).toMatchObject({ id: own.goal.id, currentAmount: 60000 });
     // And the owner's totals did not pick up the guest's gold.
     expect(JSON.stringify((await a.get('/portfolio/holdings')).body)).not.toContain('GUESTDATA');

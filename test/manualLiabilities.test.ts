@@ -40,10 +40,10 @@ describe('manual liabilities', () => {
     }
   });
 
-  it('adds manual debts to the INDmoney totals on the Liabilities page and the dashboard', async () => {
+  it('adds manual debts to INDmoney’s loans on the Liabilities page and the dashboard', async () => {
     const { app } = setup();
     await request(app).post('/api/sync/refresh');
-    // Mock INDmoney: total 4,12,500 = loans 3,80,000 + cards 32,500
+    // Mock INDmoney: loans 3,80,000 (its 32,500 of cards is left out: cards are the Budget page's)
     await request(app).post('/api/liabilities/manual').send(car);
     await request(app).post('/api/liabilities/manual').send({ name: 'Amazon Pay card', kind: 'credit_card', lender: null, amount: 10000, dueDate: '2026-11-10' });
     await request(app).post('/api/liabilities/manual').send({ name: 'Borrowed from friend', kind: 'other', lender: null, amount: 5000, dueDate: null });
@@ -51,18 +51,18 @@ describe('manual liabilities', () => {
     const l = (await request(app).get('/api/portfolio/liabilities')).body;
     expect(l).toMatchObject({
       available: true,
-      total: 412500 + 335000,
+      total: 380000 + 335000,
       loansTotal: 380000 + 320000,
-      creditCardsTotal: 32500 + 10000,
+      creditCardsTotal: 10000,
       otherTotal: 5000,
-      reportedTotal: 412500,
-      reportedItemsTotal: 412500,
+      reportedTotal: 380000,
+      reportedItemsTotal: 380000,
       manualTotal: 335000,
     });
     expect(l.items.filter((i: { source?: string }) => i.source === 'manual')).toHaveLength(3);
 
     const s = (await request(app).get('/api/dashboard/summary')).body.summary;
-    expect(s.liabilities).toEqual({ value: 412500, source: 'reported_by_indmoney' });
+    expect(s.liabilities).toEqual({ value: 380000, source: 'reported_by_indmoney' });
     expect(s.manualLiabilities).toEqual({ count: 3, total: 335000 });
   });
 
@@ -139,7 +139,7 @@ describe('loan status', () => {
 
     await request(app).put('/api/liabilities/status').send({ key: `manual:${gold.id}`, status: 'closed' });
     const l = (await request(app).get('/api/portfolio/liabilities')).body;
-    expect(l).toMatchObject({ total: 412500 + 5000, loansTotal: 380000, manualTotal: 5000 });
+    expect(l).toMatchObject({ total: 380000 + 5000, loansTotal: 380000, manualTotal: 5000 });
     expect(l.items.find((i: { manualId?: number }) => i.manualId === gold.id)).toMatchObject({ status: 'closed', amount: 0, typedAmount: 92000 });
     expect((await request(app).get('/api/dashboard/summary')).body.summary.manualLiabilities).toEqual({ count: 2, total: 5000 });
     const g = (await request(app).get('/api/goals')).body.goals.find((x: { id: number }) => x.id === goal.id);
@@ -148,6 +148,6 @@ describe('loan status', () => {
     expect((await request(app).get('/api/liabilities/manual')).body.liabilities[0].amount).toBe(92000);
 
     await request(app).put('/api/liabilities/status').send({ key: `manual:${gold.id}`, status: 'active' });
-    expect((await request(app).get('/api/portfolio/liabilities')).body).toMatchObject({ total: 412500 + 97000, manualTotal: 97000 });
+    expect((await request(app).get('/api/portfolio/liabilities')).body).toMatchObject({ total: 380000 + 97000, manualTotal: 97000 });
   });
 });

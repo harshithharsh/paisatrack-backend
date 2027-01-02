@@ -7,7 +7,7 @@ import { OWNER_ID, type ApplicationError, type Repository, type UserRepository }
 import { ownerOnly, userRoute } from '../security/session.js';
 import { UpstoxError, type UpstoxClient } from '../upstox/client.js';
 import { manualToLiability } from '../domain/manualLiabilities.js';
-import { hiddenHoldings, portfolioView, renameAssetType, setHiddenHoldings } from '../services/portfolioView.js';
+import { budgetMoney, hiddenHoldings, portfolioView, renameAssetType, setHiddenHoldings } from '../services/portfolioView.js';
 import { LOAN_STATUSES, statusKey, type Liability, type LoanStatus } from '../domain/types.js';
 
 import { countedAmount, LOAN_STATUS_KEY as STATUS_KEY, loanStatuses } from '../services/loanStatus.js';
@@ -111,19 +111,27 @@ export function apiRouter({ config, db, sourceFor, dataSource, syncs, upstox }: 
     });
   }));
 
-  // INDmoney's reported liabilities plus debts the user added by hand.
+  // INDmoney's loans, the Budget page's credit cards, and debts the user added by hand.
   r.get('/portfolio/liabilities', wrap(async (_req, res, repo) => {
     const [snap, manualRows] = await Promise.all([repo.latestSnapshot(dataSource), repo.listManualLiabilities()]);
-    const [statuses, edits] = await Promise.all([loanStatuses(repo), loanEdits(repo)]);
+    const [statuses, edits, money] = await Promise.all([loanStatuses(repo), loanEdits(repo), budgetMoney(repo, snap)]);
     // Your edits (loan amount, type, interest, and a synced loan's outstanding) apply before any total.
-    const reported = snap?.liabilities ? editReport(snap.liabilities, edits).report : null;
+    const full = snap?.liabilities ? editReport(snap.liabilities, edits).report : null;
+    // INDmoney's credit cards are left out: cards are the Budget page's own (money.cards).
+    const loans = (full?.items ?? []).filter((l) => l.kind !== 'credit_card');
+    const knownLoans = loans.filter((l) => l.amount !== null);
+    const loansItemsTotal = knownLoans.length ? Math.round(knownLoans.reduce((a, l) => a + l.amount!, 0) * 100) / 100 : null;
+    const reported = full
+      ? { items: loans, loansTotal: full.loansTotal ?? loansItemsTotal, total: full.loansTotal ?? loansItemsTotal, creditCardsTotal: null, itemsTotal: loansItemsTotal }
+      : null;
+    const cardsTotal = Math.round(money.cards.reduce((a, c) => a + (c.amount ?? 0), 0) * 100) / 100;
     // A loan you marked Closed counts ₹0; its row keeps the amount you typed (typedAmount) for reference.
     const manual = manualRows.map((m) => {
       const counted = countedAmount(m, statuses);
       const l = editedLoan(manualToLiability({ ...m, amount: counted }), edits);
       return counted === m.amount ? l : { ...l, typedAmount: m.amount };
     });
-    if (!reported && manual.length === 0) {
+    if (!reported && manual.length === 0 && money.cards.length === 0) {
       return res.json({
         available: false,
         reason: snap ? 'INDmoney did not return liabilities in the last sync. Press Refresh Data, or add your own.' : noData(repo),
@@ -136,7 +144,7 @@ export function apiRouter({ config, db, sourceFor, dataSource, syncs, upstox }: 
     const withStatus = (l: Liability) => (l.kind === 'loan' ? { ...l, status: statuses[statusKey(l)] ?? 'active', statusKey: statusKey(l) } : l);
     const sumKind = (k: string) => manual.filter((m) => m.kind === k).reduce((x, m) => x + (m.amount ?? 0), 0);
     const manualTotal = Math.round(manual.reduce((x, m) => x + (m.amount ?? 0), 0) * 100) / 100;
-    const items = [...(reported?.items ?? []), ...manual].map(withStatus);
+    const items = [...(reported?.items ?? []), ...manual, ...money.cards].map(withStatus);
     const loanAmounts = items.filter((l) => l.kind !== 'credit_card').map((l) => (l as { loanAmount?: number | null }).loanAmount);
     res.json({
       available: true,
@@ -145,9 +153,9 @@ export function apiRouter({ config, db, sourceFor, dataSource, syncs, upstox }: 
       source: 'reported_by_indmoney',
       currency: 'INR',
       // Totals combine both sources; reported* and manual* keep them apart.
-      total: add(reported?.total, manualTotal),
+      total: add(reported?.total, manualTotal + cardsTotal),
       loansTotal: add(reported?.loansTotal, sumKind('loan')),
-      creditCardsTotal: add(reported?.creditCardsTotal, sumKind('credit_card')),
+      creditCardsTotal: add(reported?.creditCardsTotal, sumKind('credit_card') + cardsTotal),
       otherTotal: sumKind('other') || null,
       reportedTotal: reported?.total ?? null,
       reportedItemsTotal: reported?.itemsTotal ?? null,

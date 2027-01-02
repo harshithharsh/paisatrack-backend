@@ -59,10 +59,12 @@ describe('REST API', () => {
     expect((await request(app).get('/api/portfolio/liabilities')).body.available).toBe(false);
     await request(app).post('/api/sync/refresh');
     const res = await request(app).get('/api/portfolio/liabilities');
-    expect(res.body).toMatchObject({ available: true, dataSource: 'mock', source: 'reported_by_indmoney', total: 412500, reportedItemsTotal: 412500, manualTotal: 0 });
-    expect(res.body.items).toHaveLength(2);
+    // INDmoney's loans only: its credit cards are left out, as cards are the Budget page's.
+    expect(res.body).toMatchObject({ available: true, dataSource: 'mock', source: 'reported_by_indmoney', total: 380000, reportedItemsTotal: 380000, manualTotal: 0 });
+    expect(res.body.items).toHaveLength(1);
+    expect(res.body.items.some((l: { kind: string }) => l.kind === 'credit_card')).toBe(false);
     const summary = await request(app).get('/api/dashboard/summary');
-    expect(summary.body.summary.liabilities).toEqual({ value: 412500, source: 'reported_by_indmoney' });
+    expect(summary.body.summary.liabilities).toEqual({ value: 380000, source: 'reported_by_indmoney' });
   });
 
   it('builds performance only from two or more syncs', async () => {

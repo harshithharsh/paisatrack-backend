@@ -275,12 +275,16 @@ describe('pay-off goals', () => {
     expect(p).toMatchObject({ currentAmount: 0, outstandingAmount: 120000, remainingAmount: 120000, status: 'behind' });
   });
 
-  it('lists INDmoney debts by kind and name and manual ones by id, skipping manual copies in the INDmoney report', () => {
+  it('lists INDmoney loans by kind and name and manual ones by id, skipping INDmoney cards and manual copies', () => {
     const d = availableDebts(
-      [{ kind: 'credit_card', name: 'HDFC Regalia', amount: 5000 }, { kind: 'loan', name: 'Gold Loan', amount: 1, source: 'manual' }],
+      [
+        { kind: 'loan', name: 'Home Loan', amount: 900000 },
+        { kind: 'credit_card', name: 'HDFC Regalia', amount: 5000 },
+        { kind: 'loan', name: 'Gold Loan', amount: 1, source: 'manual' },
+      ],
       [{ id: 7, name: 'Gold Loan', kind: 'loan', amount: 40000 }],
     );
-    expect(d.map((x) => [x.key, x.amount])).toEqual([['indmoney:credit_card:HDFC Regalia', 5000], ['manual:7', 40000]]);
+    expect(d.map((x) => [x.key, x.amount])).toEqual([['indmoney:loan:Home Loan', 900000], ['manual:7', 40000]]);
   });
 });
 

@@ -255,7 +255,7 @@ describe('budget API', () => {
     expect((await request(app).get('/api/budget?month=oct')).status).toBe(400);
   });
 
-  it('lists INDmoney bank balances and credit cards, plus manual cards, as accounts', async () => {
+  it('starts the accounts with manual cards and Cash, never INDmoney’s banks or cards', async () => {
     const { app, repo } = setup();
     const sa = (name: string, v: number): Holding => ({
       id: name, assetName: name, assetType: 'Savings Accounts', symbol: null, broker: null, currency: 'INR', currencyAssumed: false,
@@ -277,17 +277,12 @@ describe('budget API', () => {
 
     const b = (await request(app).get('/api/budget?month=2026-10')).body;
     expect(b.savings).toMatchObject({ latestTotal: 79000, startTotal: 70000, change: 9000 });
-    // The list starts from INDmoney and Cash, with no balances of your own yet.
+    // Bank accounts and cards are your own: the list starts with manual cards and Cash, with no balances yet.
     type A = { id: number; kind: string; name: string; balance: number | null; reference: { amount: number; source: string; dueDate: string | null } | null };
     expect(b.accounts.map((a: A) => [a.kind, a.name, a.balance, a.reference?.source ?? null])).toEqual([
-      ['bank', 'HDFC Bank', null, 'indmoney'],
-      ['bank', 'SBI', null, 'indmoney'],
-      ['credit_card', 'HDFC Regalia •• 1387', null, 'indmoney'],
       ['credit_card', 'Amex Gold', null, 'manual'],
       ['cash', 'Cash', null, null],
     ]);
-    expect(b.accounts[0].reference).toMatchObject({ amount: 48000 });
-    expect(b.accounts[2].reference).toMatchObject({ amount: 5000, dueDate: '2026-11-05' });
   });
 
   it('keeps your own balances, renames carry to transactions, and syncs never change the list', async () => {

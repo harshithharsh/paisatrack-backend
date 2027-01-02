@@ -452,7 +452,9 @@ describe('dashboard brief', () => {
     expect(a.body.error.code).toBe('no_api_key');
 
     const fake = scripted([{ stop: 'end_turn', content: [text('Sorry, no JSON here')] }]);
-    const { app } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: fake.create });
+    const { app, union } = await setup({ env: { ANTHROPIC_API_KEY: KEY }, create: fake.create });
+    // A bank balance is enough to brief on (it counts as a Savings Accounts holding), so start from nothing at all.
+    await request(app).delete(`/api/budget/accounts/${union.id}`);
     const noData = await request(app).post('/api/assistant/brief');
     expect(noData.body.error.code).toBe('no_data');
     expect(fake.calls).toHaveLength(0);
