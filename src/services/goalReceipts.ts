@@ -12,15 +12,25 @@ const nextMonth = (m: string) => {
  * null when the goal has no linked lines.
  */
 export async function paymentsFor(repo: UserRepository, goal: Goal, todayIso: string): Promise<number | null> {
+  return (await paymentHistory(repo, goal, todayIso))?.total ?? null;
+}
+
+/**
+ * The same payments month by month, from the goal's start month to this month (months with none are ₹0).
+ * null when the goal has no linked lines.
+ */
+export async function paymentHistory(repo: UserRepository, goal: Goal, todayIso: string): Promise<{ total: number; months: { month: string; paid: number }[] } | null> {
   if (!goal.budgetItemIds.length) return null;
   const now = monthOf(new Date(`${todayIso}T12:00:00`));
-  let total = 0;
+  const months: { month: string; paid: number }[] = [];
   for (let m = goal.startDate.slice(0, 7), n = 0; m <= now && n < 600; m = nextMonth(m), n++) {
+    let paid = 0;
     for (const t of await repo.listBudgetTransactions(m)) {
-      if (t.itemId !== null && goal.budgetItemIds.includes(t.itemId) && t.date >= goal.startDate && t.date <= todayIso) total += t.amount;
+      if (t.itemId !== null && goal.budgetItemIds.includes(t.itemId) && t.date >= goal.startDate && t.date <= todayIso) paid += t.amount;
     }
+    months.push({ month: m, paid: Math.round(paid * 100) / 100 });
   }
-  return Math.round(total * 100) / 100;
+  return { total: Math.round(months.reduce((a, x) => a + x.paid, 0) * 100) / 100, months };
 }
 
 /**

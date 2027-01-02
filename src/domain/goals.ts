@@ -123,6 +123,8 @@ export interface GoalProgress extends Goal {
   missingHoldings: string[];
   /** Receive goals: every month from the start to the target date. */
   schedule?: GoalScheduleMonth[];
+  /** Pay-off goals with Budget lines: what was paid on them each month, from the start month to this one. */
+  payments?: { month: string; paid: number }[];
   /** Where a straight-line path from the start amount to the target says you should be today. */
   expectedAmount: number | null;
   expectedPct: number | null;

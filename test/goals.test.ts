@@ -322,6 +322,9 @@ describe('pay-off goals API', () => {
     const g = (await request(app).get('/api/goals')).body.goals.find((x: { id: number }) => x.id === created.body.id);
     expect(g).toMatchObject({ currentAmount: 30000, outstandingAmount: 90000, progressPct: 25 });
     expect(g.budget).toEqual({ lines: [{ id: items[0].id, name: 'Car EMI', planned: 10000, paidThisMonth: 10000 }], planned: 10000, paidThisMonth: 10000 });
+    // Each month's payments on the linked line, from the start month to this one.
+    expect(g.payments.at(-1)).toMatchObject({ paid: 10000 });
+    expect(g.payments.reduce((a: number, m: { paid: number }) => a + m.paid, 0)).toBe(10000);
 
     // Renaming keeps the starting target; changing the debts restarts it from what they owe now.
     const renamed = await request(app).put(`/api/goals/${created.body.id}`).send({ ...created.body, name: 'Car loan gone' });

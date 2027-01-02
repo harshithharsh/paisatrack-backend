@@ -6,7 +6,7 @@ import { amountCounting, availableDebts, computeGoalProgress, outstandingOn, ove
 import type { DataSource } from '../domain/types.js';
 import type { UserRepository } from '../repositories/types.js';
 import { userRoute as wrap } from '../security/session.js';
-import { paymentsFor, receiptsFor } from '../services/goalReceipts.js';
+import { paymentHistory, paymentsFor, receiptsFor } from '../services/goalReceipts.js';
 import { editedSnapshot } from '../services/loanEdits.js';
 import { portfolioView } from '../services/portfolioView.js';
 
@@ -168,7 +168,11 @@ export function goalsRouter({ dataSource, today = localToday }: {
       asOf: snap?.capturedAt ?? null,
       basis: 'Current value of INR holdings in the chosen asset types, from the latest INDmoney sync. Monthly amount assumes no investment returns.',
       goals: await withBudget(repo, await Promise.all(goals.map(async (g) => {
-        if (g.kind === 'payoff') return computeGoalProgress(g, holdings, today(), debts, await paymentsFor(repo, g, today()));
+        if (g.kind === 'payoff') {
+          const paid = await paymentHistory(repo, g, today());
+          const p = computeGoalProgress(g, holdings, today(), debts, paid?.total ?? null);
+          return paid ? { ...p, payments: paid.months } : p;
+        }
         if (g.kind !== 'receive') return computeGoalProgress(g, holdings, today(), debts, null, programs);
         const { total, schedule } = await receiptsFor(repo, g, today());
         return { ...computeGoalProgress(g, holdings, today(), debts, total), schedule };
